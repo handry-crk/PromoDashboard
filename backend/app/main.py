@@ -58,14 +58,17 @@ ROLES = {
     "revenue_growth": "Revenue Growth Specialist",
     "planner": "Promo Planner / Marketing",
     "finance": "Finance / Cost Control",
+    "data_tech": "Data & Tech Manager",
     "channel_pic": "Channel PIC (Delivery / Marketplace)",
     "viewer": "Viewer",
 }
 
 # Hak akses: role baru memakai hak role dasar
-PERM_ALIAS = {"team_leader": "planner", "revenue_growth": "finance"}
+PERM_ALIAS = {"team_leader": "planner", "revenue_growth": "finance", "data_tech": "data"}
+# Hak "data" (Data & Tech Manager): melihat semua angka termasuk HPP, mengelola Data belajar dan momen kalender, membuka Riwayat,
+# mengunduh backup dan export. Tidak membuat/menyetujui promo, tidak mengubah HPP, biaya platform, anggota, atau Settings.
 # Slot pendaftaran mandiri (role → kuota). Role lain hanya bisa diberikan Marketing Manager.
-SIGNUP_SLOTS = {"team_leader": 1, "revenue_growth": 1}
+SIGNUP_SLOTS = {"team_leader": 1, "revenue_growth": 1, "data_tech": 1}
 EMAIL_DOMAIN = os.getenv("EMAIL_DOMAIN", "citarasakuliner.com").lower().lstrip("@")
 
 
@@ -2452,7 +2455,7 @@ def list_learnings(user=Depends(current_user)):
 
 
 @app.post("/api/learnings")
-def add_learning(body: dict, user=Depends(require("head", "planner", "finance", "channel_pic"))):
+def add_learning(body: dict, user=Depends(require("head", "planner", "finance", "channel_pic", "data"))):
     try:
         d = clean_learning(body, profiles_map())
     except ValueError as e:
@@ -2464,7 +2467,7 @@ def add_learning(body: dict, user=Depends(require("head", "planner", "finance", 
 
 
 @app.put("/api/learnings/{lid}")
-def edit_learning(lid: str, body: dict, user=Depends(require("head", "planner", "finance", "channel_pic"))):
+def edit_learning(lid: str, body: dict, user=Depends(require("head", "planner", "finance", "channel_pic", "data"))):
     r = db.learnings.find_one({"id": lid})
     if not r:
         err(404, "Data tidak ditemukan.")
@@ -2494,7 +2497,7 @@ def edit_learning(lid: str, body: dict, user=Depends(require("head", "planner", 
 
 
 @app.delete("/api/learnings/{lid}")
-def del_learning(lid: str, user=Depends(require("head", "planner", "finance", "channel_pic"))):
+def del_learning(lid: str, user=Depends(require("head", "planner", "finance", "channel_pic", "data"))):
     r = db.learnings.find_one({"id": lid})
     if not r:
         err(404, "Data tidak ditemukan.")
@@ -2506,7 +2509,7 @@ def del_learning(lid: str, user=Depends(require("head", "planner", "finance", "c
 
 
 @app.post("/api/learnings/import")
-async def import_learnings(request: Request, user=Depends(require("head", "planner", "finance", "channel_pic"))):
+async def import_learnings(request: Request, user=Depends(require("head", "planner", "finance", "channel_pic", "data"))):
     text = (await request.body()).decode("utf-8-sig")
     profs = profiles_map()
     sample = text.splitlines()[0] if text.strip() else ""
@@ -2550,19 +2553,22 @@ async def import_learnings(request: Request, user=Depends(require("head", "plann
 
 
 @app.get("/api/backup")
-def backup(user=Depends(require("head"))):
+def backup(user=Depends(require("head", "data"))):
     data = {"exportedAt": now_iso(), "app": "CRK Promo Calculator"}
     for col in ("products", "profiles", "promos", "promo_logs", "comments", "learnings", "price_versions", "profile_versions", "invites"):
         data[col] = clean(list(db[col].find({})))
     data["settings"] = public_settings(get_settings())
     data["members"] = [{k: v for k, v in clean(m).items() if k not in ("pinHash", "setupToken")} for m in db.members.find({})]
     data["audit"] = clean(list(db.audit.find({})))
+    if not (user.get("isAdmin") or user.get("perm") == "head"):
+        data.pop("invites", None)                       # link undangan dan link laporan hanya untuk Marketing Manager
+        data["settings"].pop("shareToken", None)
     audit(user, "file", "Mengunduh backup data", "Backup")
     return JSONResponse(data, headers={"Content-Disposition": f'attachment; filename="crk-promo-backup-{today().isoformat()}.json"'})
 
 
 @app.post("/api/moments")
-def add_moment(body: dict, user=Depends(require("head", "planner", "finance"))):
+def add_moment(body: dict, user=Depends(require("head", "planner", "finance", "data"))):
     try:
         date.fromisoformat(body.get("date") or "")
         if body.get("end"):
@@ -2582,7 +2588,7 @@ def add_moment(body: dict, user=Depends(require("head", "planner", "finance"))):
 
 
 @app.delete("/api/moments/{mid}")
-def del_moment(mid: str, user=Depends(require("head", "planner", "finance"))):
+def del_moment(mid: str, user=Depends(require("head", "planner", "finance", "data"))):
     old_m = next((x for x in get_settings().get("moments") or [] if x.get("id") == mid), {})
     db.settings.update_one({"_id": "main"}, {"$pull": {"moments": {"id": mid}}})
     audit(user, "kalender", "Menghapus momen", old_m.get("label", ""))
@@ -2651,7 +2657,7 @@ def csv_response(rows, name):
 @app.get("/api/export/{kind}.csv")
 def export(kind: str, token: str = "", authorization: Optional[str] = Header(None)):
     user = current_user(authorization or f"Bearer {token}")
-    if not (user.get("isAdmin") or user["perm"] in ("head", "finance")):
+    if not (user.get("isAdmin") or user["perm"] in ("head", "finance", "data")):
         err(403, "Export hanya untuk Marketing Manager, Finance, atau Revenue Growth.")
     if kind == "products":
         rows = [{"id": p["id"], "sku": p.get("sku"), "nama": p["nama"], "kategori": p.get("kategori"), "porsi": p.get("porsi"),

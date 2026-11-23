@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { motion } from "framer-motion";
-import { Tag, Package, Store, Settings as SetI, Users, GraduationCap, CalendarDays, FileUp, Search, Download } from "lucide-react";
+import { Tag, Package, Store, Settings as SetI, Users, GraduationCap, CalendarDays, FileUp, Search, Download, Database } from "lucide-react";
 import { api } from "../lib";
 import { Title, Loader, Empty, useToast } from "../ui";
 
@@ -12,8 +12,18 @@ const KIND = {
 };
 const dmy = (ymd) => (ymd ? `${ymd.slice(8, 10)}/${ymd.slice(5, 7)}/${ymd.slice(0, 4)}` : "");
 
-export default function HistoryPage() {
+export default function HistoryPage({ st }) {
   const toast = useToast();
+  const canBackup = st?.user?.isAdmin || ["head", "data"].includes(st?.user?.perm);
+  const backup = async () => {
+    try {
+      const d = await api("/backup");
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 1)], { type: "application/json" }));
+      a.download = `crk-promo-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click();
+      toast("Backup diunduh");
+    } catch (e) { toast(e.message, "bad"); }
+  };
   const [data, setData] = useState(null);
   const [cat, setCat] = useState("");
   const [by, setBy] = useState("");
@@ -62,7 +72,10 @@ export default function HistoryPage() {
   return (
     <div className="space-y-4">
       <Title a="Riwayat" b="perubahan" sub="Siapa menambah, mengubah, atau menghapus apa — nama, tanggal, dan jam"
-        right={<button className="btn-soft" onClick={exportCsv} disabled={!data.rows.length}><Download size={16} /><span className="hidden sm:inline">Unduh CSV</span></button>} />
+        right={<div className="flex flex-wrap gap-2">
+          {canBackup && <button className="btn-soft" onClick={backup}><Database size={16} /><span className="hidden sm:inline">Backup data</span></button>}
+          <button className="btn-soft" onClick={exportCsv} disabled={!data.rows.length}><Download size={16} /><span className="hidden sm:inline">Unduh CSV</span></button>
+        </div>} />
 
       <div className="card p-3 space-y-3">
         <div className="flex gap-1.5 overflow-x-auto -mx-1 px-1 pb-1">

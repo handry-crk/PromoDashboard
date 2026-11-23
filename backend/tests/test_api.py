@@ -721,3 +721,43 @@ def test_healthy_normal_price():
     tv = c.post("/api/auth/setup", json={"token": r["setupToken"], "pin": "9999"}).json()["token"]
     assert c.post("/api/pricing/check", headers=H(tv), json={"productId": "mix-mozza-ayam"}).status_code == 403
     assert c.post("/api/pricing/overview", headers=H(tv), json={"platformProfileId": "gofood"}).status_code == 403
+
+
+def test_data_tech_manager_role():
+    for col in db.list_collection_names():
+        db[col].drop()
+    ha = c.post("/api/auth/register", json={"name": "Handry", "pin": "1234", "email": "handry@citarasakuliner.com"}).json()["token"]
+    c.post("/api/seed/crk", headers=H(ha))
+    st = c.get("/api/state", headers=H(ha)).json()
+    assert st["roles"]["data_tech"] == "Data & Tech Manager"
+    assert next(x for x in st["slots"] if x["role"] == "data_tech")["quota"] == 1
+    r = c.post("/api/members", headers=H(ha), json={"name": "Dimas Data", "email": "dimas@citarasakuliner.com", "role": "data_tech"}).json()
+    td = c.post("/api/auth/setup", json={"token": r["setupToken"], "pin": "7777"}).json()["token"]
+    # only one seat
+    assert c.post("/api/members", headers=H(ha), json={"name": "Lain", "email": "lain@citarasakuliner.com", "role": "data_tech"}).status_code == 400
+    me = c.get("/api/state", headers=H(td)).json()
+    assert me["user"]["perm"] == "data" and "hpp" in me["products"][0] and me["members"] == []       # sees HPP, not the member list
+    # can: audit log, backup, export, learning data, calendar moments, pricing tools, calculator simulation
+    assert c.get("/api/audit", headers=H(td)).status_code == 200
+    b = c.get("/api/backup", headers=H(td))
+    assert b.status_code == 200 and "invites" not in b.json() and "shareToken" not in b.json()["settings"] and all("pinHash" not in m for m in b.json()["members"])
+    assert c.get("/api/export/products.csv", headers=H(td)).status_code == 200
+    l = c.post("/api/learnings", headers=H(td), json={"nama": "Hasil lama", "platformProfileId": "gofood", "mechanism": "bundle", "objective": "aov",
+               "areas": ["bandung"], "periodStart": "2026-09-01", "periodEnd": "2026-09-14", "rating": 4})
+    assert l.status_code == 200
+    assert c.post("/api/moments", headers=H(td), json={"label": "Gajian ASN", "date": "2026-12-01"}).status_code == 200
+    assert c.post("/api/pricing/overview", headers=H(td), json={"platformProfileId": "gofood"}).status_code == 200
+    assert c.post("/api/recommend", headers=H(td), json={"platformProfileId": "offline_kios", "objective": "aov"}).status_code == 200
+    # cannot: create or decide promos, change HPP / fees / settings / members
+    promo = {"nama": "x", "objective": "aov", "mechanism": "diskon_persen", "platformProfileId": "offline_kios", "areas": ["bandung"],
+             "items": [{"productId": "mix-mozza-ayam", "qty": 1}], "params": {"discountPct": 10}}
+    assert c.post("/api/promos", headers=H(td), json=promo).status_code == 403
+    assert c.post("/api/promos/run-now", headers=H(td), json={"promo": promo}).status_code == 403
+    pid = c.post("/api/promos", headers=H(ha), json=promo).json()["id"]
+    c.post(f"/api/promos/{pid}/submit", headers=H(ha))
+    assert c.post(f"/api/promos/{pid}/review", headers=H(td), json={"decision": "approve"}).status_code == 403
+    assert c.put("/api/products/mix-mozza-ayam", headers=H(td), json={"hpp": 1}).status_code == 403
+    assert c.put("/api/platform-profiles/gofood", headers=H(td), json={"ppnPct": 11}).status_code == 403
+    assert c.put("/api/settings", headers=H(td), json={"roundingStep": 100}).status_code == 403
+    assert c.post("/api/members", headers=H(td), json={"name": "Z", "email": "z@citarasakuliner.com", "role": "viewer"}).status_code == 403
+    assert c.delete(f"/api/promos/{pid}", headers=H(td)).status_code == 403

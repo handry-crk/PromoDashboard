@@ -43,7 +43,7 @@ export default function Calendar({ st }) {
   const [day, setDay] = useState(null);
   const [addMo, setAddMo] = useState(null);
   const canPlan = st.user.isAdmin || ["planner", "channel_pic", "head"].includes(st.user.perm);
-  const canMoment = st.user.isAdmin || ["planner", "head", "finance"].includes(st.user.perm);
+  const canMoment = st.user.isAdmin || ["planner", "head", "finance", "data"].includes(st.user.perm);
 
   const gridStart = useMemo(() => addDays(month, -((month.getDay() + 6) % 7)), [month]);
   const monthEnd = new Date(month.getFullYear(), month.getMonth() + 1, 0);

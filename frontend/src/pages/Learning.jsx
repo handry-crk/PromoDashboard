@@ -98,7 +98,7 @@ export default function Learning({ st }) {
   const [errors, setErrors] = useState(null);
   const [openKey, setOpenKey] = useState(null);
   const [ask, setAsk] = useState(null);
-  const canAdd = st.user.isAdmin || ["head", "planner", "finance", "channel_pic"].includes(st.user.perm);
+  const canAdd = st.user.isAdmin || ["head", "planner", "finance", "channel_pic", "data"].includes(st.user.perm);
   const load = () => api("/learnings").then(setData).catch((e) => toast(e.message, "bad"));
   useEffect(() => { load(); }, []); // eslint-disable-line
 
