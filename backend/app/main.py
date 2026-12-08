@@ -1672,9 +1672,45 @@ def migrate_marketplace_fees():
         log.warning("Migrasi tarif marketplace gagal: %s", e)
 
 
+# HPP Oktober 2026 dari Finance ("HPP - Menu PT CRK - HPP Oktober.csv"), diterapkan atas arahan Marketing Manager 8 Des 2026.
+# Cimol reguler: HPP penuh (direct material + biaya outlet 1.731 + biaya offline 1.497) + bumbu isi 8 (1.800) untuk porsi kecil
+# atau bumbu isi 16 (4.314) untuk porsi besar. Frozen: direct material saja, karena biaya online dihitung dari profil marketplace.
+# "Keju" di file = "Mozza" di dashboard. Harga jual tidak diubah.
+HPP_OKT_BASE = {"bojot": 4927, "mozza": 6392, "ayam": 6643, "beef": 6843}
+HPP_OKT_BUMBU = {"k": 1800, "b": 4314}
+HPP_OKT = {f"{k}-{sz}": base + add for k, base in HPP_OKT_BASE.items() for sz, add in HPP_OKT_BUMBU.items()}
+HPP_OKT.update({"fz-mozza-asin": 9111, "fz-mozza-bawang": 9012, "fz-mozza-balado": 9117, "fz-mozza-bbq": 9106, "fz-mozza-jagung": 8715,
+                "fz-ayam-asin": 9324, "fz-ayam-bawang": 9225, "fz-ayam-balado": 9111, "fz-ayam-bbq": 9060, "fz-ayam-jagung": 9119})
+
+
+def migrate_hpp_oktober():
+    """Jalan sekali. Setelah itu HPP diatur di Produk & HPP (edit atau import CSV)."""
+    key = "hpp_oktober_2026_12_08"
+    try:
+        s_ = db.settings.find_one({"_id": "main"})
+        if not s_ or key in (s_.get("migrations") or []) or db.products.count_documents({}) == 0:
+            return
+        changed = []
+        for pid, hpp in HPP_OKT.items():
+            p = db.products.find_one({"id": pid})
+            if p and int(p.get("hpp") or 0) != hpp:
+                db.products.update_one({"id": pid}, {"$set": {"hpp": hpp}})
+                changed.append(f"{p['nama']} {fmt_num(p.get('hpp'))} → {fmt_num(hpp)}")
+        db.settings.update_one({"_id": "main"}, {"$addToSet": {"migrations": key}})
+        if changed:
+            bump_price_version({"name": "Sistem"}, "HPP Oktober 2026 (file Finance, 8 Des 2026)")
+            for i in range(0, len(changed), 6):          # dipecah supaya tiap catatan Riwayat terbaca utuh
+                audit(None, "produk", "Mengubah HPP produk", f"HPP Oktober 2026 ({i + 1}–{min(i + 6, len(changed))} dari {len(changed)})",
+                      "; ".join(changed[i:i + 6]), "HPP - Menu PT CRK - HPP Oktober.csv")
+            log.info("HPP Oktober diterapkan ke %s produk", len(changed))
+    except Exception as e:  # pragma: no cover
+        log.warning("Migrasi HPP Oktober gagal: %s", e)
+
+
 seed_preset_members()
 migrate_kios_only_products()
 migrate_marketplace_fees()
+migrate_hpp_oktober()
 
 
 @app.post("/api/invites")

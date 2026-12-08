@@ -761,3 +761,37 @@ def test_data_tech_manager_role():
     assert c.put("/api/settings", headers=H(td), json={"roundingStep": 100}).status_code == 403
     assert c.post("/api/members", headers=H(td), json={"name": "Z", "email": "z@citarasakuliner.com", "role": "viewer"}).status_code == 403
     assert c.delete(f"/api/promos/{pid}", headers=H(td)).status_code == 403
+
+
+def test_hpp_oktober_migration():
+    from app.main import migrate_hpp_oktober, HPP_OKT
+    for col in db.list_collection_names():
+        db[col].drop()
+    ha = c.post("/api/auth/register", json={"name": "Handry", "pin": "1234", "email": "handry@citarasakuliner.com"}).json()["token"]
+    c.post("/api/seed/crk", headers=H(ha))
+    before = {p["id"]: p for p in c.get("/api/state", headers=H(ha)).json()["products"]}
+    v0 = c.get("/api/state", headers=H(ha)).json()["settings"]["priceVersion"]
+    migrate_hpp_oktober()
+    st = c.get("/api/state", headers=H(ha)).json()
+    P = {p["id"]: p for p in st["products"]}
+    # file: Cimol Bojot HPP 4.927 + bumbu isi 8 1.800 / isi 16 4.314; margin di file 3.273 dan 10.759 pada harga 10.000 / 20.000
+    assert P["bojot-k"]["hpp"] == 6727 == 10000 - 3273 and P["bojot-b"]["hpp"] == 9241 == 20000 - 10759
+    assert (P["mozza-k"]["hpp"], P["mozza-b"]["hpp"]) == (8192, 10706) == (10000 - 1808, 20000 - 9294)
+    assert (P["ayam-k"]["hpp"], P["ayam-b"]["hpp"]) == (8443, 10957) and (P["beef-k"]["hpp"], P["beef-b"]["hpp"]) == (8643, 11157)
+    assert P["fz-mozza-asin"]["hpp"] == 9111 and P["fz-ayam-bbq"]["hpp"] == 9060 and P["fz-mozza-jagung"]["hpp"] == 8715
+    assert len(HPP_OKT) == 18
+    for pid, p in P.items():                         # harga tidak berubah; produk di luar file tidak disentuh
+        assert p["prices"] == before[pid]["prices"]
+        if pid not in HPP_OKT:
+            assert p["hpp"] == before[pid]["hpp"], pid
+    assert st["settings"]["priceVersion"] == v0 + 1
+    rows = [r for r in c.get("/api/audit?category=produk", headers=H(ha)).json()["rows"] if r["action"] == "Mengubah HPP produk"]
+    assert len(rows) == 3 and all(r["byName"] == "Sistem" and r["file"].endswith("HPP Oktober.csv") for r in rows)
+    assert any("Cimol Bojot Kecil 3.341 → 6.727" in r["detail"] for r in rows)
+    # sekali saja: perubahan manual sesudahnya tidak ditimpa
+    c.put("/api/products/bojot-k", headers=H(ha), json={"hpp": 7000})
+    migrate_hpp_oktober()
+    assert db.products.find_one({"id": "bojot-k"})["hpp"] == 7000
+    # dampak yang perlu diketahui: Bojot kecil di harga 6.000 menjadi rugi
+    o = c.post("/api/pricing/overview", headers=H(ha), json={"platformProfileId": "offline_gerobak"}).json()
+    assert next(r for r in o["rows"] if r["id"] == "bojot-k")["status"] == "rugi"
