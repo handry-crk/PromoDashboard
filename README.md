@@ -97,3 +97,13 @@ Menu **Riwayat** mencatat siapa mengubah apa dan kapan: produk & HPP (nilai lama
 ## Tambah anggota langsung
 
 Settings → **Tambah anggota langsung**: Marketing Manager mengisi nama, email kantor, dan role. Anggota langsung disetujui dan membuat PIN sendiri lewat link aktivasi (`/?aktivasi=…`, berlaku `SETUP_DAYS` = 14 hari, sekali pakai). Galuh Yusnindar (Revenue Growth Specialist) dan Kintan Asokawati (Marketing Team Leader) ditambahkan otomatis saat server start.
+
+## Report Direksi (menu standar crkgroup.app)
+
+Menu **Report Direksi** (`#/direksi`, hanya Marketing Manager) menyajikan bahan meeting direksi per bulan dalam 6 slide: Ringkasan Periode, Promo 6 Bulan Terakhir, Rincian Promo, Per Channel, Perlu Perhatian, Catatan & Keputusan Meeting. Bisa dicetak ke PDF (A4 landscape, satu slide per halaman).
+
+- Tidak ada rumus baru: status dari `effective_status()`, skor / kuadran / gate dari ringkasan promo yang tersimpan, pencapaian dan contribution dari hasil aktual.
+- Promo masuk suatu bulan bila periodenya beririsan dengan bulan itu. Promo yang periodenya sudah lewat tetapi belum ditutup tetap dihitung berjalan di bulan berjalan (sama dengan `/api/public-metrics`).
+- Bulan berjalan tidak dibandingkan dalam persen dengan bulan sebelumnya untuk angka akumulatif.
+- Catatan meeting tersimpan per bulan di koleksi `direksi_notes` dan ikut backup.
+- API: `GET /api/direksi/report?month=`, `PUT /api/direksi/notes?month=`, `GET /api/public-metrics/direksi?month=` (header `X-API-Key` = `METRICS_API_KEY`; bentuk standar untuk report.crkgroup.app).

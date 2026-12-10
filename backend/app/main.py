@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import csv
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -2591,7 +2592,7 @@ async def import_learnings(request: Request, user=Depends(require("head", "plann
 @app.get("/api/backup")
 def backup(user=Depends(require("head", "data"))):
     data = {"exportedAt": now_iso(), "app": "CRK Promo Calculator"}
-    for col in ("products", "profiles", "promos", "promo_logs", "comments", "learnings", "price_versions", "profile_versions", "invites"):
+    for col in ("products", "profiles", "promos", "promo_logs", "comments", "learnings", "price_versions", "profile_versions", "invites", "direksi_notes"):
         data[col] = clean(list(db[col].find({})))
     data["settings"] = public_settings(get_settings())
     data["members"] = [{k: v for k, v in clean(m).items() if k not in ("pinHash", "setupToken")} for m in db.members.find({})]
@@ -2738,6 +2739,196 @@ def public_metrics(key: str = ""):
                                    if ((p.get("actual") or {}).get("at") or "").startswith(month)),
             "pendingApproval": sum(1 for p in promos if p.get("status") in ("review_finance", "review_head")),
             "unverifiedPlatforms": db.profiles.count_documents({"verified": False})}
+
+
+# ---------------------------------------------------------------------------
+# Report Direksi: bahan meeting direksi per bulan + API bentuk standar untuk report.crkgroup.app
+# Tidak ada rumus baru: status dari effective_status(), skor/kuadran/gate dari summary promo yang tersimpan,
+# pencapaian dan contribution dari hasil aktual yang dihitung actual_promo().
+# ---------------------------------------------------------------------------
+DIREKSI_NOTE_FIELDS = ("highlights", "issues", "decisions")
+CH_NAMES = {"offline": "Offline", "online_food": "Online Food", "marketplace": "Marketplace", "event": "Event"}
+
+
+def _dk_month(m: str | None) -> str:
+    m = m or today().strftime("%Y-%m")
+    try:
+        y, mo = m.split("-")
+        if len(m) != 7 or not (2020 <= int(y) <= 2100 and 1 <= int(mo) <= 12):
+            raise ValueError
+    except ValueError:
+        err(422, "Format bulan harus YYYY-MM.")
+    return m
+
+
+def _dk_range(m: str):
+    y, mo = int(m[:4]), int(m[5:])
+    first = date(y, mo, 1)
+    nxt = date(y + (mo == 12), mo % 12 + 1, 1)
+    return first, nxt - timedelta(days=1)
+
+
+def _dk_prev(m: str) -> str:
+    first, _ = _dk_range(m)
+    return (first - timedelta(days=1)).strftime("%Y-%m")
+
+
+def _dk_mean(xs):
+    xs = [x for x in xs if x is not None]
+    return sum(xs) / len(xs) if xs else None
+
+
+def direksi_month(month: str, promos: list, profs: dict) -> dict:
+    """Angka satu bulan. Promo masuk bulan itu bila periodenya beririsan dengan bulan tersebut."""
+    first, last = _dk_range(month)
+    rows = []
+    for p in promos:
+        st, waiting = effective_status(p)
+        if st not in ("approved", "running", "done"):
+            continue
+        try:
+            ps, pe = date.fromisoformat(p.get("periodStart")), date.fromisoformat(p.get("periodEnd"))
+        except Exception:
+            continue
+        # promo yang periodenya sudah lewat tetapi belum ditutup tetap dihitung berjalan di bulan berjalan (sama dengan /api/public-metrics)
+        if (pe < first or ps > last) and not (st == "running" and month == today().strftime("%Y-%m")):
+            continue
+        sums = list((p.get("summary") or {}).values())
+        act = p.get("actual") or {}
+        prof = profs.get(p.get("platformProfileId"), {})
+        worst = min(sums, key=lambda x: x["health"]["score"]) if sums else None
+        rows.append({"id": p["id"], "kode": p.get("kode"), "nama": p.get("nama"), "status": st, "waitingActual": waiting,
+                     "platform": prof.get("label") or "?", "channelType": prof.get("channelType"),
+                     "mechanism": E.MECHANISMS.get(p.get("mechanism")) or p.get("mechanism"),
+                     "periodStart": p.get("periodStart"), "periodEnd": p.get("periodEnd"), "endsInMonth": first <= pe <= last,
+                     "healthScore": worst["health"]["score"] if worst else None, "health": worst["health"]["label"] if worst else None,
+                     "quadrant": worst["quadrant"] if worst else None, "gate": worst["gate"] if worst else None,
+                     "quadrants": [x["quadrant"] for x in sums], "scores": [x["health"]["score"] for x in sums],
+                     "achievement": act.get("achievement") if st == "done" else None,
+                     "contribution": act.get("contribution") if (act.get("at") or "").startswith(month) else None})
+    done = [r for r in rows if r["status"] == "done" and r["endsInMonth"]]
+    scores = [s for r in rows for s in r["scores"]]
+    quads = [q for r in rows for q in r["quadrants"]]
+    # contribution: aturan yang sama dengan /api/public-metrics (hasil aktual yang diisi pada bulan itu)
+    contribution = sum((p.get("actual") or {}).get("contribution") or 0 for p in promos
+                       if ((p.get("actual") or {}).get("at") or "").startswith(month))
+    ach = _dk_mean([r["achievement"] for r in done])
+    return {"rows": sorted(rows, key=lambda r: (r["periodStart"] or "", r["kode"] or "")),
+            "promoActive": sum(1 for r in rows if r["status"] in ("running", "done")), "promoScheduled": sum(1 for r in rows if r["status"] == "approved"),
+            "promoDone": len(done), "achievementPct": round(ach * 100, 1) if ach is not None else None,
+            "contribution": contribution, "avgHealthScore": round(sum(scores) / len(scores)) if scores else None,
+            "stars": quads.count("Star"), "marginTraps": quads.count("Margin Trap")}
+
+
+def direksi_build(month: str) -> dict:
+    promos = list(db.promos.find({}))
+    profs = profiles_map()
+    cur, prevm = direksi_month(month, promos, profs), _dk_prev(month)
+    prev = direksi_month(prevm, promos, profs)
+    is_current = month == today().strftime("%Y-%m")
+    first, last = _dk_range(month)
+    # angka "saat ini" hanya bermakna untuk bulan berjalan
+    now = {"pendingApproval": None, "waitingActual": None, "unverifiedPlatforms": None}
+    pend, wait, unver = [], [], []
+    if is_current:
+        pend = [p for p in promos if p.get("status") in ("review_finance", "review_head")]
+        wait = [p for p in promos if effective_status(p)[1]]
+        unver = [x for x in profs.values() if x.get("verified") is False]
+        now = {"pendingApproval": len(pend), "waitingActual": len(wait), "unverifiedPlatforms": len(unver)}
+
+    def M(key, label, unit, better, value, prv, agg="last", partial=False, note=None):
+        return {"key": key, "label": label, "unit": unit, "agg": agg, "better": better, "value": value, "prev": prv,
+                "target": None, "partial": bool(partial and is_current), "note": note}
+
+    metrics = [
+        M("promoActive", "Promo berjalan", "promo", "none", cur["promoActive"], prev["promoActive"], "sum", True),
+        M("promoDone", "Promo selesai", "promo", "none", cur["promoDone"], prev["promoDone"], "sum", True),
+        M("achievementPct", "Pencapaian target rata-rata", "%", "up", cur["achievementPct"], prev["achievementPct"], "avg",
+          note="Rata-rata pencapaian promo yang selesai di bulan ini"),
+        M("contribution", "Contribution aktual", "Rp", "up", cur["contribution"], prev["contribution"], "sum", True,
+          note="Dari hasil aktual yang diisi pada bulan ini"),
+        M("avgHealthScore", "Skor kesehatan promo", "skor", "up", cur["avgHealthScore"], prev["avgHealthScore"], "avg"),
+        M("marginTraps", "Promo Margin Trap", "promo", "down", cur["marginTraps"], prev["marginTraps"], "sum", True),
+        M("stars", "Promo Star", "promo", "up", cur["stars"], prev["stars"], "sum", True),
+        M("pendingApproval", "Menunggu approval", "promo", "down", now["pendingApproval"], None),
+        M("waitingActual", "Belum diisi hasil aktual", "promo", "down", now["waitingActual"], None),
+        M("unverifiedPlatforms", "Biaya platform belum diverifikasi", "profil", "down", now["unverifiedPlatforms"], None),
+    ]
+    att = []
+    for p in wait:
+        att.append({"level": "bad", "title": f"{p.get('kode') or ''} {p.get('nama') or ''}".strip(),
+                    "detail": f"Periode berakhir {p.get('periodEnd')}, hasil aktual belum diisi."})
+    for r in cur["rows"]:
+        if r["status"] in ("running", "approved") and r["gate"] == "HOLD":
+            att.append({"level": "bad", "title": f"{r['kode'] or ''} {r['nama'] or ''}".strip(), "detail": "Activity Gate HOLD tetapi promo sudah disetujui / berjalan."})
+        elif "Margin Trap" in r["quadrants"] and r["status"] != "done":
+            att.append({"level": "warn", "title": f"{r['kode'] or ''} {r['nama'] or ''}".strip(), "detail": f"Kuadran Margin Trap di {r['platform']}: menarik bagi customer, margin tipis."})
+        if r["status"] == "done" and r["endsInMonth"] and r["achievement"] is not None and r["achievement"] < 0.8:
+            att.append({"level": "warn", "title": f"{r['kode'] or ''} {r['nama'] or ''}".strip(),
+                        "detail": f"Pencapaian {round(r['achievement'] * 100)}% dari target (di bawah 80%)."})
+    if pend:
+        att.append({"level": "warn", "title": f"{len(pend)} promo menunggu approval",
+                    "detail": ", ".join(f"{p.get('kode') or p.get('nama')}" for p in pend[:8]) + ("…" if len(pend) > 8 else "")})
+    if unver:
+        att.append({"level": "warn", "title": f"{len(unver)} profil biaya platform belum diverifikasi",
+                    "detail": ", ".join(x.get("label") or "?" for x in unver[:8]) + ("…" if len(unver) > 8 else "")})
+    att.sort(key=lambda a: a["level"] != "bad")
+    # tren 6 bulan terakhir (bulan terpilih paling kanan)
+    trend, m = [], month
+    for _ in range(6):
+        x = cur if m == month else prev if m == prevm else direksi_month(m, promos, profs)
+        trend.append({"month": m, "promoActive": x["promoActive"], "promoDone": x["promoDone"], "achievementPct": x["achievementPct"],
+                      "contribution": x["contribution"]})
+        m = _dk_prev(m)
+    trend.reverse()
+    by_ch = []
+    for ch, label in CH_NAMES.items():
+        rs = [r for r in cur["rows"] if r["channelType"] == ch]
+        if rs:
+            a = _dk_mean([r["achievement"] for r in rs if r["status"] == "done" and r["endsInMonth"]])
+            by_ch.append({"channel": label, "promos": len(rs), "running": sum(1 for r in rs if r["status"] == "running"),
+                          "done": sum(1 for r in rs if r["status"] == "done"), "achievementPct": round(a * 100, 1) if a is not None else None,
+                          "contribution": sum(r["contribution"] or 0 for r in rs),
+                          "avgHealthScore": round(_dk_mean([s for r in rs for s in r["scores"]])) if any(r["scores"] for r in rs) else None})
+    n = db.direksi_notes.find_one({"month": month}) or {}
+    rows = [{k: v for k, v in r.items() if k not in ("quadrants", "scores", "id", "endsInMonth")} for r in cur["rows"]]
+    return {"app": "promo", "month": month, "prevMonth": prevm, "isCurrent": is_current, "today": today().isoformat(),
+            "period": {"from": first.isoformat(), "to": (min(last, today()) if is_current else last).isoformat(), "running": is_current},
+            "metrics": metrics, "attention": att[:25], "attentionCount": len(att), "promos": rows, "scheduled": cur["promoScheduled"],
+            "trend": trend, "byChannel": by_ch,
+            "notes": {**{f: n.get(f, "") for f in DIREKSI_NOTE_FIELDS}, "updatedAt": n.get("updatedAt"), "updatedBy": n.get("updatedBy")}}
+
+
+@app.get("/api/direksi/report")
+def direksi_report(month: str = "", user=Depends(require("head"))):
+    return {**direksi_build(_dk_month(month or None)), "canEdit": True}
+
+
+@app.put("/api/direksi/notes")
+def direksi_notes(body: dict, month: str = "", user=Depends(require("head"))):
+    month = _dk_month(month or None)
+    old = db.direksi_notes.find_one({"month": month}) or {}
+    data = {}
+    for f in DIREKSI_NOTE_FIELDS:
+        v = body.get(f, old.get(f, ""))
+        if not isinstance(v, str) or len(v) > 4000:
+            err(422, "Catatan maksimal 4.000 karakter per kolom.")
+        data[f] = v.strip()
+    meta = {"updatedAt": now_iso(), "updatedBy": user.get("name")}
+    db.direksi_notes.update_one({"month": month}, {"$set": {"month": month, **data, **meta}}, upsert=True)
+    audit(user, "settings", "Mengubah catatan Report Direksi", month)
+    return {**data, **meta}
+
+
+@app.get("/api/public-metrics/direksi")
+def public_direksi(month: str = "", to: str = "", x_api_key: str = Header(default="")):
+    """Bentuk standar semua app crkgroup.app. `month`, atau `to` (tanggal) untuk bulan yang memuatnya."""
+    if not x_api_key or not hmac.compare_digest(x_api_key, METRICS_API_KEY):
+        err(401, "API key tidak valid.")
+    r = direksi_build(_dk_month(month or to[:7] or None))
+    pf, pl = _dk_range(r["prevMonth"])
+    return {"app": "promo", "granularity": "month", "period": r["period"], "prev": {"from": pf.isoformat(), "to": pl.isoformat()},
+            "metrics": r["metrics"], "attention": r["attention"], "notes": r["notes"], "asOf": now_iso()}
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Home as HomeI, Calculator as CalcI, Sparkles, Library as LibI, MoreHorizontal, Package, Store, Settings as SetI, LogOut, CalendarDays, Bot, GraduationCap, History as HistI, BarChart3, BadgeDollarSign } from "lucide-react";
+import { Home as HomeI, Calculator as CalcI, Sparkles, Library as LibI, MoreHorizontal, Package, Store, Settings as SetI, LogOut, CalendarDays, Bot, GraduationCap, History as HistI, BarChart3, BadgeDollarSign, Presentation } from "lucide-react";
 import { api, setToken, getToken } from "./lib";
 import { Loader, useToast, Sheet } from "./ui";
 import Login from "./pages/Login";
@@ -20,6 +20,7 @@ import HistoryPage from "./pages/History";
 import Plan from "./pages/Plan";
 import Performance from "./pages/Performance";
 import Pricing from "./pages/Pricing";
+import Direksi from "./pages/Direksi";
 
 function useHash() {
   const [h, setH] = useState(window.location.hash.slice(1) || "/");
@@ -42,6 +43,7 @@ const NAV = [
 const MORE = [
   { to: "/asisten", label: "Asisten promo", short: "Asisten", icon: Bot },
   { to: "/performa", label: "Performa promo", short: "Performa", icon: BarChart3 },
+  { to: "/direksi", label: "Report Direksi", short: "Direksi", icon: Presentation, headOnly: true },
   { to: "/belajar", label: "Data belajar", short: "Belajar", icon: GraduationCap },
   { to: "/produk", label: "Produk & HPP", short: "Produk", icon: Package },
   { to: "/harga", label: "Harga jual sehat", short: "Harga", icon: BadgeDollarSign, noDesk: true },
@@ -90,6 +92,7 @@ function Main() {
     case "/belajar": page = <Learning {...props} />; break;
     case "/harga": page = <Pricing {...props} />; break;
     case "/performa": page = <Performance {...props} />; break;
+    case "/direksi": page = <Direksi />; break;
     case "/rencana": page = <Plan {...props} />; break;
     case "/riwayat": page = <HistoryPage {...props} />; break;
     case "/library": page = <Library {...props} />; break;
@@ -102,7 +105,9 @@ function Main() {
   const viewer = !st.user.isAdmin && st.user.perm === "viewer";
   const HIDE = viewer ? ["/hitung", "/rekomendasi", "/settings", "/riwayat", "/harga"] : [];
   const nav = NAV.filter((n) => !HIDE.includes(n.to));
-  const moreNav = MORE.filter((n) => !HIDE.includes(n.to));
+  const isHead = st.user.isAdmin || st.user.perm === "head";
+  const moreNav = MORE.filter((n) => !HIDE.includes(n.to) && (!n.headOnly || isHead));
+  if (path === "/direksi" && !isHead) page = <div className="card p-6 text-[15px]">Report Direksi hanya untuk Marketing Manager.</div>;
   if (viewer && ["/hitung", "/rekomendasi", "/riwayat", "/rencana", "/harga"].includes(path)) {
     page = <div className="card p-6 text-[15px]">Halaman ini hanya untuk tim yang menghitung promo. Sebagai Viewer, Anda bisa melihat promo di Library dan Kalender.</div>;
   }
@@ -119,9 +124,9 @@ function Main() {
               <div className="text-[17px]"><b className="font-extrabold">Promo</b> Calculator</div>
             </div>
           </a>
-          <nav className="hidden xl:flex ml-4 gap-0.5">
+          <nav className="hidden xl:flex ml-2 2xl:ml-4 2xl:gap-0.5">
             {[...nav, ...moreNav].filter((n) => !n.noDesk).map((n) => (
-              <a key={n.to} href={`#${n.to}`} className={`relative px-2 py-1.5 rounded-full text-[13px] font-semibold whitespace-nowrap ${active(n.to) ? "text-bata" : "text-cream/85 hover:text-cream"}`}>
+              <a key={n.to} href={`#${n.to}`} className={`relative px-1.5 2xl:px-2 py-1.5 rounded-full text-[13px] font-semibold whitespace-nowrap ${active(n.to) ? "text-bata" : "text-cream/85 hover:text-cream"}`}>
                 {active(n.to) && <motion.span layoutId="navpill" className="absolute inset-0 rounded-full bg-cream" transition={{ type: "spring", stiffness: 400, damping: 30 }} />}
                 <span className="relative">{n.short || n.label}</span>
               </a>

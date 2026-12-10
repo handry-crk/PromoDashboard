@@ -795,3 +795,65 @@ def test_hpp_oktober_migration():
     # dampak yang perlu diketahui: Bojot kecil di harga 6.000 menjadi rugi
     o = c.post("/api/pricing/overview", headers=H(ha), json={"platformProfileId": "offline_gerobak"}).json()
     assert next(r for r in o["rows"] if r["id"] == "bojot-k")["status"] == "rugi"
+
+
+def test_report_direksi():
+    """Menu Report Direksi: akses, angka sama dengan sumber yang sudah ada, catatan meeting, API bentuk standar."""
+    from datetime import date, timedelta
+    for col in db.list_collection_names():
+        db[col].drop()
+    ha = c.post("/api/auth/register", json={"name": "Handry", "pin": "1234", "email": "handry@citarasakuliner.com"}).json()["token"]
+    c.post("/api/seed/crk", headers=H(ha))
+    r = c.post("/api/members", headers=H(ha), json={"name": "Vina Viewer", "email": "vina@citarasakuliner.com", "role": "viewer"}).json()
+    tv = c.post("/api/auth/setup", json={"token": r["setupToken"], "pin": "7777"}).json()["token"]
+    r = c.post("/api/members", headers=H(ha), json={"name": "Fina", "email": "fina@citarasakuliner.com", "role": "finance"}).json()
+    tf = c.post("/api/auth/setup", json={"token": r["setupToken"], "pin": "8888"}).json()["token"]
+    month = date.today().strftime("%Y-%m")
+    assert c.get("/api/direksi/report").status_code == 401
+    for t in (tv, tf):
+        assert c.get("/api/direksi/report", headers=H(t)).status_code == 403
+        assert c.put("/api/direksi/notes", headers=H(t), json={"highlights": "x"}).status_code == 403
+    assert c.get("/api/direksi/report?month=2026-13", headers=H(ha)).status_code == 422
+    # satu promo berjalan sekarang, lalu ditutup dengan hasil aktual
+    promo = {"nama": "Uji direksi", "objective": "aov", "mechanism": "diskon_persen", "platformProfileId": "offline_kios", "areas": ["bandung"],
+             "items": [{"productId": "mix-mozza-ayam", "qty": 1}], "params": {"discountPct": 10}}
+    out = c.post("/api/promos/run-now", headers=H(ha), json={"promo": promo, "days": 3})
+    assert out.status_code == 200, out.text
+    d = c.get("/api/direksi/report", headers=H(ha)).json()
+    m = {x["key"]: x for x in d["metrics"]}
+    pm = c.get("/api/public-metrics?key=change-me-metrics").json()
+    assert d["month"] == month and d["isCurrent"] and d["canEdit"]
+    assert m["promoActive"]["value"] == pm["running"] == sum(1 for p in d["promos"] if p["status"] == "running")
+    assert m["pendingApproval"]["value"] == pm["pendingApproval"] and m["unverifiedPlatforms"]["value"] == pm["unverifiedPlatforms"]
+    assert m["contribution"]["value"] == pm["contributionMtd"] and m["contribution"]["partial"] is True
+    assert m["achievementPct"]["value"] is None and m["achievementPct"]["partial"] is False
+    pid = next(p["id"] for p in c.get("/api/state", headers=H(ha)).json()["promos"] if p["nama"] == "Uji direksi")
+    v = c.post(f"/api/promos/{pid}/actual", headers=H(ha), json={"units": 900, "takeRate": 12, "incRevenue": 5000000, "finish": True}).json()
+    d = c.get("/api/direksi/report", headers=H(ha)).json()
+    m = {x["key"]: x for x in d["metrics"]}
+    pm = c.get("/api/public-metrics?key=change-me-metrics").json()
+    assert m["promoDone"]["value"] == 1 and m["contribution"]["value"] == pm["contributionMtd"] == v["actual"]["contribution"]
+    assert m["achievementPct"]["value"] == round(v["actual"]["achievement"] * 100, 1)
+    assert len(d["trend"]) == 6 and d["trend"][-1]["month"] == month and d["trend"][-1]["promoDone"] == 1
+    assert all(a["level"] in ("bad", "warn") and a["title"] and a["detail"] for a in d["attention"])
+    # bulan lalu: angka "saat ini" kosong, tidak ditandai bulan berjalan
+    prev = (date.today().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    dp = c.get(f"/api/direksi/report?month={prev}", headers=H(ha)).json()
+    mp = {x["key"]: x for x in dp["metrics"]}
+    assert not dp["isCurrent"] and mp["pendingApproval"]["value"] is None and mp["contribution"]["partial"] is False
+    # catatan meeting
+    assert c.put("/api/direksi/notes", headers=H(ha), json={"issues": "y" * 4001}).status_code == 422
+    n = c.put("/api/direksi/notes", headers=H(ha), json={"highlights": " Promo AOV jalan ", "decisions": "Lanjut 2 minggu"})
+    assert n.status_code == 200 and n.json()["highlights"] == "Promo AOV jalan" and n.json()["updatedBy"] == "Handry"
+    n2 = c.put("/api/direksi/notes", headers=H(ha), json={"issues": "Stok mozza"}).json()
+    assert n2["decisions"] == "Lanjut 2 minggu" and n2["issues"] == "Stok mozza"           # kolom yang tidak dikirim tidak terhapus
+    assert c.get("/api/backup", headers=H(ha)).json()["direksi_notes"][0]["month"] == month
+    # API standar
+    assert c.get("/api/public-metrics/direksi").status_code == 401
+    assert c.get("/api/public-metrics/direksi", headers={"X-API-Key": "salah"}).status_code == 401
+    p = c.get(f"/api/public-metrics/direksi?to={date.today().isoformat()}", headers={"X-API-Key": "change-me-metrics"})
+    assert p.status_code == 200
+    j = p.json()
+    assert j["app"] == "promo" and j["granularity"] == "month" and j["period"]["running"] is True and j["notes"]["issues"] == "Stok mozza"
+    assert {"key", "label", "unit", "agg", "better", "value", "prev", "target", "partial", "note"} <= set(j["metrics"][0])
+    assert [x["value"] for x in j["metrics"]] == [x["value"] for x in d["metrics"]]
