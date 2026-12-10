@@ -19,6 +19,7 @@ const monthLabel = (m) => (m ? `${BULAN[+m.slice(5) - 1]} ${m.slice(0, 4)}` : ""
 const shiftMonth = (m, n) => { const d = new Date(+m.slice(0, 4), +m.slice(5) - 1 + n, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; };
 const thisMonth = () => shiftMonth(`${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, "0")}`, 0);
 const shortDate = (d) => (d ? new Date(d).toLocaleDateString("id-ID", { day: "numeric", month: "short" }) : "–");
+const SM = "hidden sm:table-cell print:table-cell";
 const dec = (v, d = 1) => v.toLocaleString("id-ID", { maximumFractionDigits: d });
 const val = (m, v = m.value) => (v == null ? "–" : m.unit === "Rp" ? rpShort(v) : m.unit === "%" ? `${dec(v)}%` : num(v));
 
@@ -165,7 +166,7 @@ export default function Direksi() {
   const prevLabel = ready ? monthLabel(d.prevMonth) : "";
   const M = ready ? Object.fromEntries(d.metrics.map((m) => [m.key, m])) : {};
   const LVL = { bad: ["border-bata", "Perlu tindakan"], warn: ["border-warn", "Perlu dicek"] };
-  const R = ({ children, bad }) => <td className={`td num text-right whitespace-nowrap ${bad ? "font-bold text-bata" : ""}`}>{children}</td>;
+  const R = ({ children, bad, sm }) => <td className={`td num text-right whitespace-nowrap ${bad ? "font-bold text-bata" : ""} ${sm ? SM : ""}`}>{children}</td>;
   const pill = "inline-flex h-10 items-center rounded-full border border-line bg-white/70";
 
   return (
@@ -217,37 +218,37 @@ export default function Direksi() {
             {!d.promos.length ? <p className="text-[14px] text-ink/60">Tidak ada promo yang disetujui, berjalan, atau selesai di bulan ini.</p> : (
               <div className="scroll-x rounded-2xl border border-line">
                 <table className="w-full border-collapse">
-                  <thead><tr>{["Kode", "Promo", "Periode", "Status", "Kesehatan", "Kuadran", "Gate"].map((h) => <th key={h} className="th whitespace-nowrap">{h}</th>)}<th className="th whitespace-nowrap text-right">Capaian</th><th className="th whitespace-nowrap text-right">Contribution</th></tr></thead>
+                  <thead><tr>{[["Kode", 1], ["Promo", 0], ["Periode", 1], ["Status", 0], ["Kesehatan", 1], ["Kuadran", 1], ["Gate", 1]].map(([h, sm]) => <th key={h} className={`th whitespace-nowrap ${sm ? SM : ""}`}>{h}</th>)}<th className="th whitespace-nowrap text-right">Capaian</th><th className={`th whitespace-nowrap text-right ${SM}`}>Contribution</th></tr></thead>
                   <tbody>
                     {d.promos.map((p, i) => (
                       <tr key={i}>
-                        <td className="td whitespace-nowrap num">{p.kode || "–"}</td>
-                        <td className="td min-w-[120px]"><b>{p.nama}</b><div className="text-[12px] text-ink/60">{p.platform} · {p.mechanism}</div></td>
-                        <td className="td whitespace-nowrap text-[13px]">{shortDate(p.periodStart)} – {shortDate(p.periodEnd)}</td>
-                        <td className="td whitespace-nowrap">{STATUS[p.status] || p.status}{p.waitingActual && <div className="text-[12px] font-bold text-bata">Belum diisi hasil</div>}</td>
-                        <td className="td">{p.health ? <Badge label={p.health} /> : "–"}</td>
-                        <td className="td">{p.quadrant ? <Badge label={p.quadrant} /> : "–"}</td>
-                        <td className="td">{p.gate ? <Badge label={p.gate} /> : "–"}</td>
+                        <td className={`td whitespace-nowrap num ${SM}`}>{p.kode || "–"}</td>
+                        <td className="td sm:min-w-[120px]"><b>{p.nama}</b><div className="text-[12px] text-ink/60">{p.platform} · {p.mechanism}</div><div className="text-[12px] text-ink/60 sm:hidden print:hidden">{p.kode} · {shortDate(p.periodStart)} – {shortDate(p.periodEnd)}{p.contribution != null ? ` · ${rpShort(p.contribution)}` : ""}</div><div className="mt-1 flex flex-wrap gap-1 sm:hidden print:hidden">{p.health && <Badge label={p.health} />}{p.quadrant && <Badge label={p.quadrant} />}{p.gate && <Badge label={p.gate} />}</div></td>
+                        <td className={`td whitespace-nowrap text-[13px] ${SM}`}>{shortDate(p.periodStart)} – {shortDate(p.periodEnd)}</td>
+                        <td className="td sm:whitespace-nowrap">{STATUS[p.status] || p.status}{p.waitingActual && <div className="text-[12px] font-bold text-bata">Belum diisi hasil</div>}</td>
+                        <td className={`td ${SM}`}>{p.health ? <Badge label={p.health} /> : "–"}</td>
+                        <td className={`td ${SM}`}>{p.quadrant ? <Badge label={p.quadrant} /> : "–"}</td>
+                        <td className={`td ${SM}`}>{p.gate ? <Badge label={p.gate} /> : "–"}</td>
                         <R bad={p.achievement != null && p.achievement < 0.8}>{p.achievement == null ? "–" : `${dec(p.achievement * 100, 0)}%`}</R>
-                        <R>{p.contribution == null ? "–" : rpShort(p.contribution)}</R>
+                        <td className={`td num text-right whitespace-nowrap ${SM}`}>{p.contribution == null ? "–" : rpShort(p.contribution)}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
             )}
-            <p className="mt-2 text-[12px] text-ink/60">Kesehatan, kuadran, dan gate memakai area dengan skor terendah. <span className="no-print lg:hidden">Geser tabel ke samping untuk kolom lain.</span></p>
+            <p className="mt-2 text-[12px] text-ink/60">Kesehatan, kuadran, dan gate memakai area dengan skor terendah. <span className="no-print sm:hidden">Kolom lain tampil di layar lebar dan di cetakan.</span></p>
           </Slide>
 
           <Slide {...slide(4)} kicker="Rincian" title="Per Channel">
             {!d.byChannel.length ? <p className="text-[14px] text-ink/60">Belum ada promo di bulan ini.</p> : (
               <div className="scroll-x rounded-2xl border border-line">
                 <table className="w-full border-collapse">
-                  <thead><tr><th className="th">Channel</th>{["Promo", "Berjalan", "Selesai", "Skor kesehatan", "Pencapaian", "Contribution"].map((h) => <th key={h} className="th whitespace-nowrap text-right">{h}</th>)}</tr></thead>
+                  <thead><tr><th className="th">Channel</th>{[["Promo", 0], ["Berjalan", 1], ["Selesai", 1], ["Skor", 0], ["Capaian", 0], ["Contribution", 1]].map(([h, sm]) => <th key={h} className={`th whitespace-nowrap text-right ${sm ? SM : ""}`}>{h}</th>)}</tr></thead>
                   <tbody>
                     {d.byChannel.map((c) => (
-                      <tr key={c.channel}><td className="td font-bold">{c.channel}</td><R>{num(c.promos)}</R><R>{num(c.running)}</R><R>{num(c.done)}</R><R>{c.avgHealthScore ?? "–"}</R>
-                        <R bad={c.achievementPct != null && c.achievementPct < 80}>{c.achievementPct == null ? "–" : `${dec(c.achievementPct, 0)}%`}</R><R>{c.contribution ? rp(c.contribution) : "–"}</R></tr>
+                      <tr key={c.channel}><td className="td font-bold">{c.channel}<div className="text-[12px] font-normal text-ink/60 sm:hidden print:hidden">{num(c.running)} berjalan · {num(c.done)} selesai{c.contribution ? ` · ${rpShort(c.contribution)}` : ""}</div></td><R>{num(c.promos)}</R><R sm>{num(c.running)}</R><R sm>{num(c.done)}</R><R>{c.avgHealthScore ?? "–"}</R>
+                        <R bad={c.achievementPct != null && c.achievementPct < 80}>{c.achievementPct == null ? "–" : `${dec(c.achievementPct, 0)}%`}</R><R sm>{c.contribution ? rp(c.contribution) : "–"}</R></tr>
                     ))}
                   </tbody>
                 </table>
