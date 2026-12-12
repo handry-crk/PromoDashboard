@@ -867,9 +867,9 @@ def test_rain_season():
     c.post("/api/seed/crk", headers=H(ha))
     d = c.get("/api/rain?area=bandung", headers=H(ha)).json()
     assert d["season"]["rainHours"] == "15.00–21.00" and d["season"]["dryHours"] == "11.00–15.00" and d["season"]["days"] == 90
-    # 50% penjualan di jam hujan × hujan 1 dari 2 hari × turun 30% = 7,5%
+    # 50% penjualan di jam hujan × hujan 75% hari × turun 40% = 15%
     im = d["impact"]
-    assert im["lossPct"] == 7.5 and im["dailyRevenue"] == 132_804_000 + 303_082_800 and im["lossPerDay"] == round(132_804_000 * .075) + round(303_082_800 * .075)
+    assert im["lossPct"] == 15.0 and im["dailyRevenue"] == 132_804_000 + 303_082_800 and im["lossPerDay"] == round(132_804_000 * .15) + round(303_082_800 * .15)
     P = {p["key"]: p for p in d["plays"]}
     assert list(P) == ["sebelum_hujan", "paket_ngeju", "stok_hujan", "paket_hujan_online"]
     a = next(o for o in P["sebelum_hujan"]["options"] if o["label"] == "Cimol Mozza Besar" and o["platformProfileId"] == "offline_gerobak")
@@ -912,10 +912,10 @@ def test_rain_season():
     cal = c.get("/api/calendar?start=2027-01-01&end=2027-01-31", headers=H(ha)).json()
     assert any(m["label"].startswith("Musim hujan (hujan 14.00") and m["type"] == "musim" for m in cal["moments"])
     r = c.put("/api/rain", headers=H(ha), json={"reset": True}).json()
-    assert r["impact"]["lossPct"] == 7.5 and not r["config"]["custom"]
+    assert r["impact"]["lossPct"] == 15.0 and not r["config"]["custom"]
     # asisten
     bot = c.post("/api/bot", headers=H(ha), json={"message": "musim hujan enaknya promo apa?"}).json()
-    assert bot["link"]["to"] == "/hujan" and "Sebelum Hujan" in bot["reply"] and "7.5%" in bot["reply"]
+    assert bot["link"]["to"] == "/hujan" and "Sebelum Hujan" in bot["reply"] and "15%" in bot["reply"]
     # viewer tidak melihat angka margin
     r2 = c.post("/api/members", headers=H(ha), json={"name": "Vina", "email": "vina@citarasakuliner.com", "role": "viewer"}).json()
     tv = c.post("/api/auth/setup", json={"token": r2["setupToken"], "pin": "5555"}).json()["token"]
@@ -1141,3 +1141,20 @@ def test_rain_hours_follow_forecast():
     assert any("asumsi manual" in x["action"] for x in c.get("/api/audit?q=Jam hujan", headers=H(ha)).json()["rows"])
     on = c.put("/api/rain", headers=H(ha), json={"follow": True}).json()
     assert on["config"]["rainSource"] == "prakiraan"
+
+
+def test_rain_assumption_migration():
+    from app.main import migrate_rain_assumption
+    for col in db.list_collection_names():
+        db[col].drop()
+    ha = c.post("/api/auth/register", json={"name": "Handry", "pin": "1234", "email": "handry@citarasakuliner.com"}).json()["token"]
+    c.post("/api/seed/crk", headers=H(ha))
+    c.put("/api/rain", headers=H(ha), json={"sharePct": 55, "rainDayPct": 50, "dropPct": 30})     # asumsi lama yang sudah diubah tim
+    migrate_rain_assumption()
+    cf = c.get("/api/rain", headers=H(ha)).json()["config"]
+    assert (cf["sharePct"], cf["rainDayPct"], cf["dropPct"]) == (55, 75, 40)                    # isian lain tetap
+    row = c.get("/api/audit?q=analisa sales", headers=H(ha)).json()["rows"][0]
+    assert row["byName"] == "Sistem" and "Peluang hari hujan 50 → 75" in row["detail"] and "Penurunan saat hujan 30 → 40" in row["detail"]
+    c.put("/api/rain", headers=H(ha), json={"dropPct": 35})
+    migrate_rain_assumption()                                                                    # sekali saja
+    assert c.get("/api/rain", headers=H(ha)).json()["config"]["dropPct"] == 35

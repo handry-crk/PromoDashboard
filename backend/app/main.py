@@ -1749,11 +1749,31 @@ def migrate_hpp_november():
         log.warning("Migrasi HPP November gagal: %s", e)
 
 
+def migrate_rain_assumption():
+    """Sekali: asumsi dampak hujan dari analisa sales 5–11 Des 2026 (keputusan Marketing Manager 12 Des 2026)."""
+    key = "rain_assumption_2026_12_12"
+    try:
+        s_ = db.settings.find_one({"_id": "main"})
+        if not s_ or key in (s_.get("migrations") or []):
+            return
+        cur = {**RAIN_DEFAULT, **(s_.get("rain") or {})}
+        old = (s_.get("rain") or {})
+        before = (old.get("rainDayPct", 50), old.get("dropPct", 30))
+        if s_.get("rain"):
+            db.settings.update_one({"_id": "main"}, {"$set": {"rain.rainDayPct": 75, "rain.dropPct": 40}})
+        db.settings.update_one({"_id": "main"}, {"$addToSet": {"migrations": key}})
+        audit(None, "settings", "Mengubah asumsi musim hujan", "Dari analisa sales vs hujan 5–11 Des 2026",
+              f"Peluang hari hujan {before[0]} → 75; Penurunan saat hujan {before[1]} → 40")
+    except Exception as e:  # pragma: no cover
+        log.warning("Migrasi asumsi hujan gagal: %s", e)
+
+
 seed_preset_members()
 migrate_kios_only_products()
 migrate_marketplace_fees()
 migrate_hpp_oktober()
 migrate_hpp_november()
+migrate_rain_assumption()
 
 
 @app.post("/api/invites")
@@ -2987,7 +3007,7 @@ def public_direksi(month: str = "", to: str = "", x_api_key: str = Header(defaul
 # musim hujan: asumsi jam hujan, perkiraan dampak, dan promo per jendela jam
 # ---------------------------------------------------------------------------
 RAIN_DEFAULT = {"start": "2026-12-01", "end": "2027-02-28", "openFrom": 11, "rainFrom": 15, "rainTo": 21,
-                "sharePct": 50, "rainDayPct": 50, "dropPct": 30, "dryHourSharePct": 30,
+                "sharePct": 50, "rainDayPct": 75, "dropPct": 40, "dryHourSharePct": 30,
                 "upsizeOffRp": 2000, "bundleOffRp": 3000, "frozenOffRp": 6000}
 RAIN_LIMITS = {"openFrom": (0, 23), "rainFrom": (1, 23), "rainTo": (2, 24), "sharePct": (0, 100), "rainDayPct": (0, 100), "dropPct": (0, 100),
                "dryHourSharePct": (1, 100), "upsizeOffRp": (0, 20000), "bundleOffRp": (0, 50000), "frozenOffRp": (0, 100000)}
@@ -3424,6 +3444,9 @@ UPDATES = [
     {"id": "2026-12-12-3", "date": "2026-12-12", "title": "Yang baru",
      "text": "Setiap login, fitur baru yang belum Anda lihat muncul di sini. Daftar lengkapnya ada di menu Lainnya → Yang baru.",
      "to": "/update", "hide": ["head", "data"]},
+    {"id": "2026-12-12-7", "date": "2026-12-12", "title": "Asumsi dampak hujan diperbarui",
+     "text": "Dari analisa sales 5–11 Des: hari hujan menurunkan sales gerobak sekitar 20%, dan hujan turun di ±75% hari. Asumsi Musim hujan sekarang: penurunan saat hujan 40%, peluang hari hujan 75%. Perkiraan dampak musim naik dari 7,5% ke 15%.",
+     "to": "/hujan", "hide": ["viewer"]},
     {"id": "2026-12-12-6", "date": "2026-12-12", "title": "Jam hujan mengikuti prakiraan",
      "text": "Jam hujan di Musim hujan tidak lagi tetap 15.00–21.00. Jam mulai dan selesai diambil dari median hari hujan menurut prakiraan per area, dan jam promo Sebelum Hujan dan Paket Ngeju ikut menyesuaikan. Asumsi manual tetap jadi cadangan dan bisa dipakai lagi lewat Ubah asumsi.",
      "to": "/hujan", "hide": ["viewer"]},
