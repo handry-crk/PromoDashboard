@@ -2,6 +2,7 @@ import { useState } from "react";
 import { motion } from "framer-motion";
 import { Calculator, Sparkles, Database, CalendarDays } from "lucide-react";
 import { api, rpShort, STATUS, fmtDate } from "../lib";
+import { RainHomeCard } from "./Weather";
 import { Title, Stat, Quadrant, MiniBall, Badge, Empty, useToast, fireConfetti } from "../ui";
 
 export default function Home({ st, reload }) {
@@ -61,6 +62,8 @@ export default function Home({ st, reload }) {
           </div>
         </div>
       </motion.section>
+
+      {!(!st.user.isAdmin && st.user.perm === "viewer") && <RainHomeCard />}
 
       {(() => {
         const perm = st.user.perm;

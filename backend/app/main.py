@@ -3268,6 +3268,17 @@ def bot_rain(ctx: dict, user: dict) -> dict:
         o = ok[0]
         lines.append(f"**{p['title']}** ({p['hours']}): {o['label']} {E.rp(o['customerPays'])}, CM {E.rp(o['cm'])} ({o['cmPct'] * 100:.1f}%)"
                      + (" — tanpa diskon." if p.get("menuOnly") else "."))
+    try:
+        w = wx_view(rain_cfg(get_settings()))
+        ad = w["areas"][area]["days"]
+        if w["points"]:
+            tx = []
+            for d_, lbl in zip(ad[:2], ("Hari ini", "Besok")):
+                tx.append(f"{lbl}: hujan di {d_['rainyPoints']} dari {d_['points']} titik pada jam {w['window']}"
+                          + (f", mulai sekitar {hh(d_['firstRain'])}" if d_["firstRain"] is not None else ""))
+            lines.insert(1, "Prakiraan cuaca " + r["areaLabel"] + " — " + "; ".join(tx) + ".")
+    except Exception:
+        pass
     lines.append(f"Angka untuk {r['areaLabel']}. Jam dan besar dampak hujan masih asumsi, belum dari data POS.")
     return {"context": ctx, "reply": "\n\n".join(lines), "link": {"to": "/hujan", "label": "Buka Musim hujan"}, "chips": back}
 
@@ -3400,6 +3411,9 @@ UPDATES = [
     {"id": "2026-12-12-3", "date": "2026-12-12", "title": "Yang baru",
      "text": "Setiap login, fitur baru yang belum Anda lihat muncul di sini. Daftar lengkapnya ada di menu Lainnya → Yang baru.",
      "to": "/update", "hide": ["head", "data"]},
+    {"id": "2026-12-12-5", "date": "2026-12-12", "title": "Prakiraan hujan nyata (uji coba)",
+     "text": "Halaman Musim hujan dan Beranda sekarang menampilkan prakiraan hujan per jam 3 hari ke depan dari 6 titik di Bandung Raya dan 9 titik di Jabodetabek, plus tanda kapan Paket Ngeju sebaiknya dijalankan. Sumber: Open-Meteo, masih uji coba.",
+     "to": "/hujan"},
     {"id": "2026-12-12-4", "date": "2026-12-12", "title": "HPP November 2026 (proporsional)",
      "text": "HPP cimol reguler, Mix, Kuah Keju Mozza, dan Frozen sekarang memakai HPP November proporsional dari Finance (termasuk biaya outlet, bumbu, dan logistik). Harga jual tidak berubah. Cek ulang margin di Produk & HPP dan Harga jual sehat.",
      "to": "/produk", "hide": ["viewer"]},
@@ -3486,6 +3500,173 @@ def delete_update(uid: str, user=Depends(require("head"))):
     db.updates.delete_one({"id": uid})
     audit(user, "settings", "Menghapus pengumuman Yang baru", u.get("title", ""))
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# cuaca nyata (uji coba): prakiraan hujan per jam dari Open-Meteo untuk beberapa titik per area
+# Paket gratis Open-Meteo hanya untuk evaluasi/non-komersial. Ganti ke paket berbayar atau API resmi BMKG untuk pemakaian rutin.
+# ---------------------------------------------------------------------------
+WX_URL = os.getenv("WEATHER_API_URL", "https://api.open-meteo.com/v1/forecast")
+WX_KEY = os.getenv("WEATHER_API_KEY", "")          # diisi bila nanti berlangganan (customer API)
+WX_CACHE_MIN = 60
+WX_DAYS = 3
+WX_RAIN_MM = 0.5          # jam dihitung hujan bila curah hujan ≥ 0,5 mm
+WX_RAIN_PROB = 70         # ...atau peluang hujan ≥ 70%
+WX_MIN_HOURS = 2          # titik dihitung "hujan di jam promo" bila ≥ 2 jam hujan dalam jendela jam hujan
+WX_AREA_SHARE = 50        # area dihitung "hujan" bila ≥ 50% titik hujan di jam promo
+WX_POINTS_DEFAULT = [
+    {"id": "bdg-pusat", "area": "bandung", "name": "Bandung pusat", "lat": -6.9218, "lon": 107.6070},
+    {"id": "bdg-dago", "area": "bandung", "name": "Bandung utara (Dago)", "lat": -6.8850, "lon": 107.6130},
+    {"id": "bdg-ujungberung", "area": "bandung", "name": "Bandung timur (Ujungberung)", "lat": -6.9120, "lon": 107.7010},
+    {"id": "bdg-baleendah", "area": "bandung", "name": "Bandung selatan (Baleendah)", "lat": -7.0040, "lon": 107.6270},
+    {"id": "bdg-cimahi", "area": "bandung", "name": "Cimahi", "lat": -6.8722, "lon": 107.5425},
+    {"id": "bdg-jatinangor", "area": "bandung", "name": "Jatinangor", "lat": -6.9330, "lon": 107.7690},
+    {"id": "jkt-pusat", "area": "jakarta", "name": "Jakarta Pusat", "lat": -6.1754, "lon": 106.8272},
+    {"id": "jkt-selatan", "area": "jakarta", "name": "Jakarta Selatan", "lat": -6.2440, "lon": 106.8000},
+    {"id": "jkt-timur", "area": "jakarta", "name": "Jakarta Timur", "lat": -6.2250, "lon": 106.9000},
+    {"id": "jkt-barat", "area": "jakarta", "name": "Jakarta Barat", "lat": -6.1900, "lon": 106.7600},
+    {"id": "jkt-utara", "area": "jakarta", "name": "Jakarta Utara", "lat": -6.1580, "lon": 106.9060},
+    {"id": "jkt-depok", "area": "jakarta", "name": "Depok", "lat": -6.3910, "lon": 106.8300},
+    {"id": "jkt-bogor", "area": "jakarta", "name": "Bogor", "lat": -6.5950, "lon": 106.8000},
+    {"id": "jkt-tangsel", "area": "jakarta", "name": "Tangerang Selatan", "lat": -6.3000, "lon": 106.6800},
+    {"id": "jkt-bekasi", "area": "jakarta", "name": "Bekasi", "lat": -6.2380, "lon": 106.9900},
+]
+
+
+def wx_points(s: dict | None = None) -> list:
+    s = s if s is not None else get_settings()
+    return s.get("weatherPoints") or WX_POINTS_DEFAULT
+
+
+def wx_fetch(points: list) -> list:
+    """Satu panggilan untuk semua titik. Dipisah supaya bisa diganti di tes."""
+    import httpx
+    params = {"latitude": ",".join(f"{p['lat']:.4f}" for p in points), "longitude": ",".join(f"{p['lon']:.4f}" for p in points),
+              "hourly": "precipitation,precipitation_probability", "timezone": "Asia/Jakarta", "forecast_days": WX_DAYS}
+    if WX_KEY:
+        params["apikey"] = WX_KEY
+    r = httpx.get(WX_URL, params=params, timeout=15)
+    r.raise_for_status()
+    data = r.json()
+    return data if isinstance(data, list) else [data]
+
+
+def wx_raw(force: bool = False) -> dict:
+    pts = wx_points()
+    sig = "|".join(f"{p['id']}:{p['lat']}:{p['lon']}" for p in pts)
+    c = db.weather.find_one({"_id": "cache"}) or {}
+    fresh = c.get("at") and datetime.fromisoformat(c["at"]) > datetime.now(timezone.utc) - timedelta(minutes=WX_CACHE_MIN)
+    if c.get("sig") == sig and fresh and not force:
+        return c
+    try:
+        data = wx_fetch(pts)
+        if len(data) != len(pts):
+            raise ValueError("jumlah titik tidak cocok")
+        c = {"_id": "cache", "sig": sig, "at": now_iso(), "data": [{"time": d["hourly"]["time"], "mm": d["hourly"]["precipitation"],
+                                                                    "prob": d["hourly"].get("precipitation_probability") or []} for d in data], "error": None}
+        db.weather.replace_one({"_id": "cache"}, c, upsert=True)
+        return c
+    except Exception as e:
+        log.warning("Ambil data cuaca gagal: %s", e)
+        if c.get("sig") == sig and c.get("data"):
+            return {**c, "error": "Data cuaca terbaru gagal diambil. Menampilkan data terakhir."}
+        return {"at": None, "data": [], "error": "Data cuaca belum bisa diambil. Coba lagi nanti."}
+
+
+def wx_is_rain(mm, prob) -> bool:
+    return (mm or 0) >= WX_RAIN_MM or (prob or 0) >= WX_RAIN_PROB
+
+
+def wx_view(cfg: dict, force: bool = False) -> dict:
+    pts = wx_points()
+    raw = wx_raw(force)
+    rf, rt = int(cfg["rainFrom"]), int(cfg["rainTo"])
+    days = [(today() + timedelta(days=i)).isoformat() for i in range(WX_DAYS)]
+    now_h = datetime.now(WIB).strftime("%Y-%m-%dT%H:00")
+    points = []
+    for p, d in zip(pts, raw.get("data") or []):
+        per = {}
+        for i, t in enumerate(d["time"]):
+            day, h = t[:10], int(t[11:13])
+            if day not in days or h < 6:
+                continue
+            mm = d["mm"][i] if i < len(d["mm"]) else None
+            prob = d["prob"][i] if i < len(d["prob"]) else None
+            per.setdefault(day, []).append({"h": h, "mm": mm, "prob": prob, "rain": wx_is_rain(mm, prob), "past": t < now_h})
+        pdays = []
+        for day in days:
+            hrs = per.get(day, [])
+            win = [x for x in hrs if rf <= x["h"] < rt]
+            rain_h = [x["h"] for x in win if x["rain"]]
+            pdays.append({"date": day, "hours": hrs, "rainHours": len(rain_h), "firstRain": min(rain_h) if rain_h else None,
+                          "mmWindow": round(sum(x["mm"] or 0 for x in win), 1), "rainy": len(rain_h) >= WX_MIN_HOURS})
+        points.append({**p, "days": pdays})
+    areas = {}
+    for a in AREA_NAMES:
+        ap = [p for p in points if p["area"] == a]
+        out = []
+        for i, day in enumerate(days):
+            n = sum(1 for p in ap if p["days"][i]["rainy"])
+            first = [p["days"][i]["firstRain"] for p in ap if p["days"][i]["rainy"]]
+            share = round(n / len(ap) * 100) if ap else 0
+            out.append({"date": day, "rainyPoints": n, "points": len(ap), "share": share, "rainy": bool(ap) and share >= WX_AREA_SHARE,
+                        "firstRain": min(first) if first else None})
+        areas[a] = {"label": AREA_NAMES[a], "days": out}
+    return {"source": "Open-Meteo", "trial": not WX_KEY, "fetchedAt": raw.get("at"), "error": raw.get("error"), "days": days,
+            "window": f"{hh(rf)}–{hh(rt)}", "rule": {"mm": WX_RAIN_MM, "prob": WX_RAIN_PROB, "minHours": WX_MIN_HOURS, "areaShare": WX_AREA_SHARE},
+            "areas": areas, "points": points,
+            "attribution": "Data cuaca: Open-Meteo.com (CC BY 4.0)" + ("" if WX_KEY else " · uji coba paket gratis, untuk evaluasi")}
+
+
+@app.get("/api/weather")
+def get_weather(refresh: bool = False, user=Depends(current_user)):
+    s = get_settings()
+    force = refresh and (user.get("isAdmin") or user.get("perm") in ("head", "data"))
+    return wx_view(rain_cfg(s), bool(force))
+
+
+@app.put("/api/weather/points")
+def put_weather_points(body: dict, user=Depends(require("head"))):
+    """Ganti titik acuan cuaca. Kirim {"reset": true} untuk kembali ke titik bawaan."""
+    cur = wx_points()
+    if body.get("reset"):
+        db.settings.update_one({"_id": "main"}, {"$unset": {"weatherPoints": ""}})
+        audit(user, "settings", "Mengembalikan titik cuaca ke bawaan")
+        return {"points": WX_POINTS_DEFAULT}
+    pts, seen = [], set()
+    for i, p in enumerate(body.get("points") or []):
+        name = str(p.get("name") or "").strip()[:50]
+        if not name:
+            err(400, f"Titik {i + 1}: isi nama titik.")
+        if p.get("area") not in AREA_NAMES:
+            err(400, f"{name}: pilih area.")
+        try:
+            lat, lon = round(float(p.get("lat")), 5), round(float(p.get("lon")), 5)
+        except (TypeError, ValueError):
+            err(400, f"{name}: koordinat harus angka (contoh -6.9218 dan 107.6070).")
+        if not (-11 <= lat <= 6 and 95 <= lon <= 141):
+            err(400, f"{name}: koordinat di luar Indonesia. Lintang dulu (minus), lalu bujur.")
+        pid = str(p.get("id") or "")[:40] or secrets.token_hex(4)
+        if pid in seen:
+            pid = secrets.token_hex(4)
+        seen.add(pid)
+        pts.append({"id": pid, "area": p["area"], "name": name, "lat": lat, "lon": lon})
+    if not pts:
+        err(400, "Minimal 1 titik.")
+    if len(pts) > 40:
+        err(400, "Maksimal 40 titik.")
+    for a in AREA_NAMES:
+        if not any(p["area"] == a for p in pts):
+            err(400, f"{AREA_NAMES[a]} belum punya titik.")
+    db.settings.update_one({"_id": "main"}, {"$set": {"weatherPoints": pts}})
+    old = {p["id"]: p for p in cur}
+    added = [p["name"] for p in pts if p["id"] not in old]
+    removed = [p["name"] for p in cur if p["id"] not in {x["id"] for x in pts}]
+    moved = [p["name"] for p in pts if p["id"] in old and (old[p["id"]]["lat"], old[p["id"]]["lon"], old[p["id"]]["name"]) != (p["lat"], p["lon"], p["name"])]
+    detail = "; ".join(x for x in (f"tambah {', '.join(added)}" if added else "", f"hapus {', '.join(removed)}" if removed else "",
+                                   f"ubah {', '.join(moved)}" if moved else "") if x)
+    audit(user, "settings", "Mengubah titik cuaca", f"{len(pts)} titik", detail)
+    return {"points": pts}
 
 
 # ---------------------------------------------------------------------------

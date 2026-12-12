@@ -1015,3 +1015,73 @@ def test_hpp_november_migration():
     migrate_hpp_november()
     assert db.products.find_one({"id": "mozza-b"})["hpp"] == 14000
     assert any(u["title"].startswith("HPP November") for u in c.get("/api/updates", headers=H(ha)).json()["items"])
+
+
+def test_weather_points_forecast():
+    from datetime import date, timedelta
+    import app.main as M
+    for col in db.list_collection_names():
+        db[col].drop()
+    ha = c.post("/api/auth/register", json={"name": "Handry", "pin": "1234", "email": "handry@citarasakuliner.com"}).json()["token"]
+    c.post("/api/seed/crk", headers=H(ha))
+    calls = []
+    d0 = date.today()
+
+    def fake(points):
+        calls.append(len(points))
+        out = []
+        for k, p in enumerate(points):
+            t, mm, pr = [], [], []
+            for i in range(3):
+                for h in range(24):
+                    t.append(f"{(d0 + timedelta(days=i)).isoformat()}T{h:02d}:00")
+                    # Bandung: hujan hari ini 16–18 di 4 titik pertama; Jakarta: hanya besok, peluang 80% jam 19–20 di semua titik
+                    rain_b = p["area"] == "bandung" and i == 0 and 16 <= h <= 18 and k < 4
+                    mm.append(2.0 if rain_b else 0.1)
+                    pr.append(80 if (p["area"] == "jakarta" and i == 1 and h in (19, 20)) else 10)
+            out.append({"hourly": {"time": t, "precipitation": mm, "precipitation_probability": pr}})
+        return out
+    M.wx_fetch = fake
+    w = c.get("/api/weather", headers=H(ha)).json()
+    assert calls == [15] and w["trial"] and "Open-Meteo" in w["attribution"] and w["window"] == "15.00–21.00"
+    b, j = w["areas"]["bandung"]["days"], w["areas"]["jakarta"]["days"]
+    assert (b[0]["rainyPoints"], b[0]["points"], b[0]["share"], b[0]["rainy"], b[0]["firstRain"]) == (4, 6, 67, True, 16)
+    assert not b[1]["rainy"] and (j[1]["rainyPoints"], j[1]["points"], j[1]["rainy"], j[1]["firstRain"]) == (9, 9, True, 19) and not j[0]["rainy"]
+    p0 = w["points"][0]
+    assert p0["days"][0]["rainHours"] == 3 and p0["days"][0]["mmWindow"] == round(3 * 2.0 + 3 * 0.1, 1) and p0["days"][0]["hours"][0]["h"] == 6
+    # cache: tidak memanggil ulang dalam 60 menit; refresh paksa hanya untuk Manager/Data
+    c.get("/api/weather", headers=H(ha))
+    assert calls == [15]
+    c.get("/api/weather?refresh=true", headers=H(ha))
+    assert calls == [15, 15]
+    # sumber gagal: tetap menampilkan data terakhir dengan pesan
+    def boom(points):
+        raise RuntimeError("down")
+    M.wx_fetch = boom
+    w2 = c.get("/api/weather?refresh=true", headers=H(ha)).json()
+    assert w2["error"] and w2["areas"]["bandung"]["days"][0]["rainy"]
+    # asisten ikut menyebut prakiraan
+    M.wx_fetch = fake
+    db.weather.drop()
+    bot = c.post("/api/bot", headers=H(ha), json={"message": "hujan, promo apa?"}).json()
+    assert "Hari ini: hujan di 4 dari 6 titik" in bot["reply"] and "mulai sekitar 16.00" in bot["reply"]
+    # ubah titik: validasi, catatan Riwayat, cache ikut berganti
+    pts = c.get("/api/weather", headers=H(ha)).json()["points"]
+    keep = [{k: p[k] for k in ("id", "area", "name", "lat", "lon")} for p in pts]
+    assert c.put("/api/weather/points", headers=H(ha), json={"points": [{**keep[0], "lat": 107.6, "lon": -6.9}]}).status_code == 400
+    assert c.put("/api/weather/points", headers=H(ha), json={"points": [x for x in keep if x["area"] == "bandung"]}).status_code == 400
+    new = keep[:-1] + [{"area": "jakarta", "name": "Outlet Cibubur", "lat": -6.37, "lon": 106.89}]
+    r = c.put("/api/weather/points", headers=H(ha), json={"points": new})
+    assert r.status_code == 200 and len(r.json()["points"]) == 15
+    w3 = c.get("/api/weather", headers=H(ha)).json()
+    assert calls[-1] == 15 and any(p["name"] == "Outlet Cibubur" for p in w3["points"])
+    log = c.get("/api/audit?q=titik cuaca", headers=H(ha)).json()["rows"]
+    assert "tambah Outlet Cibubur" in log[0]["detail"] and "hapus Bekasi" in log[0]["detail"]
+    assert c.put("/api/weather/points", headers=H(ha), json={"reset": True}).json()["points"][-1]["name"] == "Bekasi"
+    # role lain boleh melihat, tidak boleh mengubah atau refresh paksa
+    r2 = c.post("/api/members", headers=H(ha), json={"name": "Pita", "email": "pita@citarasakuliner.com", "role": "channel_pic"}).json()
+    tp = c.post("/api/auth/setup", json={"token": r2["setupToken"], "pin": "6666"}).json()["token"]
+    c.get("/api/weather", headers=H(ha))          # titik baru → cache baru
+    n = len(calls)
+    assert c.get("/api/weather?refresh=true", headers=H(tp)).status_code == 200 and len(calls) == n
+    assert c.put("/api/weather/points", headers=H(tp), json={"reset": True}).status_code == 403

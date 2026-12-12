@@ -3,6 +3,7 @@ import { CloudRain, Sun, Calculator, Save, SlidersHorizontal, AlertTriangle, Che
 import { api, rp, pc, fmtDate } from "../lib";
 import { Title, Loader, useToast, Sheet, Empty } from "../ui";
 import { go } from "../App";
+import { RainForecast } from "./Weather";
 
 const AREAS = [["bandung", "Bandung Raya"], ["jakarta", "Jabodetabek"]];
 const WIN = { kering: { icon: Sun, tone: "#B8741A", bg: "#F6E7C8", text: "Jam kering" }, hujan: { icon: CloudRain, tone: "#2F4F6B", bg: "#DCE5EC", text: "Jam hujan" },
@@ -124,6 +125,8 @@ export default function Rain({ st, reload }) {
         ))}
       </div>
       </div>
+
+      <RainForecast area={area} canEdit={d.canEdit} />
 
       <section className="card p-4 space-y-3">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
