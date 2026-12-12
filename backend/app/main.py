@@ -1907,8 +1907,12 @@ def calendar(start: str = "", end: str = "", user=Depends(current_user)):
     for r in rows:
         r.pop("_a"), r.pop("_b")
     vis = [r for r in rows if r["periodEnd"] >= ds.isoformat() and r["periodStart"] <= de.isoformat()]
-    return {"start": ds.isoformat(), "end": de.isoformat(), "promos": vis, "conflicts": conflicts,
-            "moments": moments_between(ds, de, s)}
+    moments = moments_between(ds, de, s)
+    rc = rain_cfg(s)
+    if rc["end"] >= ds.isoformat() and rc["start"] <= de.isoformat():
+        moments.append({"date": rc["start"], "end": rc["end"], "label": f"Musim hujan (hujan {hh(rc['rainFrom'])}–{hh(rc['rainTo'])})", "type": "musim"})
+        moments.sort(key=lambda x: x["date"])
+    return {"start": ds.isoformat(), "end": de.isoformat(), "promos": vis, "conflicts": conflicts, "moments": moments}
 
 
 def promo_rows():
@@ -1995,7 +1999,7 @@ def clean_ctx(ctx: dict) -> dict:
                 out.pop(k)
     if out.get("mechanism") not in E.MECHANISMS:
         out.pop("mechanism", None)
-    if out.get("intent") not in ("what", "when", "plan"):
+    if out.get("intent") not in ("what", "when", "plan", "rain"):
         out.pop("intent", None)
     try:
         out["maxDiscountPct"] = max(5, min(50, int(float(out["maxDiscountPct"]))))
@@ -2326,6 +2330,8 @@ def api_bot(body: dict, user=Depends(current_user)):
     ctx = clean_ctx(ctx)
     if ctx.get("platformProfileId") not in profs:
         ctx.pop("platformProfileId", None)
+    if ctx.get("intent") == "rain":
+        return bot_rain(ctx, user)
     if ctx.get("intent") == "plan":
         return bot_plan(ctx, profs, user)
     need = T.missing(ctx)
@@ -2929,6 +2935,296 @@ def public_direksi(month: str = "", to: str = "", x_api_key: str = Header(defaul
     pf, pl = _dk_range(r["prevMonth"])
     return {"app": "promo", "granularity": "month", "period": r["period"], "prev": {"from": pf.isoformat(), "to": pl.isoformat()},
             "metrics": r["metrics"], "attention": r["attention"], "notes": r["notes"], "asOf": now_iso()}
+
+
+# ---------------------------------------------------------------------------
+# musim hujan: asumsi jam hujan, perkiraan dampak, dan promo per jendela jam
+# ---------------------------------------------------------------------------
+RAIN_DEFAULT = {"start": "2026-12-01", "end": "2027-02-28", "openFrom": 11, "rainFrom": 15, "rainTo": 21,
+                "sharePct": 50, "rainDayPct": 50, "dropPct": 30, "dryHourSharePct": 30,
+                "upsizeOffRp": 2000, "bundleOffRp": 3000, "frozenOffRp": 6000}
+RAIN_LIMITS = {"openFrom": (0, 23), "rainFrom": (1, 23), "rainTo": (2, 24), "sharePct": (0, 100), "rainDayPct": (0, 100), "dropPct": (0, 100),
+               "dryHourSharePct": (1, 100), "upsizeOffRp": (0, 20000), "bundleOffRp": (0, 50000), "frozenOffRp": (0, 100000)}
+RAIN_NAMES = {"start": "Mulai musim", "end": "Selesai musim", "openFrom": "Jam buka", "rainFrom": "Jam hujan mulai", "rainTo": "Jam hujan selesai",
+              "sharePct": "Porsi penjualan di jam hujan", "rainDayPct": "Peluang hari hujan", "dropPct": "Penurunan saat hujan",
+              "dryHourSharePct": "Porsi penjualan jam kering", "upsizeOffRp": "Hemat naik porsi", "bundleOffRp": "Hemat paket keju",
+              "frozenOffRp": "Hemat paket Frozen"}
+
+
+def rain_cfg(s: dict) -> dict:
+    cfg = {**RAIN_DEFAULT, **{k: v for k, v in (s.get("rain") or {}).items() if k in RAIN_DEFAULT}}
+    cfg["custom"] = bool(s.get("rain"))
+    cfg["updatedBy"], cfg["updatedAt"] = (s.get("rainMeta") or {}).get("by"), (s.get("rainMeta") or {}).get("at")
+    return cfg
+
+
+def hh(h) -> str:
+    return f"{int(h):02d}.00"
+
+
+def rain_season(cfg: dict):
+    a, b = date.fromisoformat(cfg["start"]), date.fromisoformat(cfg["end"])
+    t = today()
+    left = max(0, (b - max(a, t)).days + 1) if t <= b else 0
+    return a, b, {"start": a.isoformat(), "end": b.isoformat(), "days": (b - a).days + 1, "daysLeft": left,
+                  "status": "belum" if t < a else "lewat" if t > b else "berjalan",
+                  "rainHours": f"{hh(cfg['rainFrom'])}–{hh(cfg['rainTo'])}", "dryHours": f"{hh(cfg['openFrom'])}–{hh(cfg['rainFrom'])}"}
+
+
+def rain_impact(cfg: dict, s: dict, season: dict) -> dict:
+    """Perkiraan sederhana: porsi penjualan di jam hujan × peluang hari hujan × penurunan saat hujan."""
+    loss = cfg["sharePct"] / 100 * cfg["rainDayPct"] / 100 * cfg["dropPct"] / 100
+    rows = []
+    for prof in profiles_map().values():
+        if prof.get("channelType") != "offline" or prof.get("productChannel") != "gerobak":
+            continue
+        for a in AREA_NAMES:
+            b = baseline_for(s, prof["id"], a) or {}
+            try:
+                daily = float(b.get("outlets") or 0) * float(b.get("openRate") or 100) / 100 * float(b.get("trxPerOutletDay") or 0) * float(b.get("aovNormal") or 0)
+            except (TypeError, ValueError):
+                daily = 0
+            if daily > 0:
+                rows.append({"platformProfileId": prof["id"], "platformLabel": prof["label"], "area": a, "areaLabel": AREA_NAMES[a],
+                             "dailyRevenue": E.r(daily), "lossPerDay": E.r(daily * loss), "lossSeason": E.r(daily * loss * season["days"]),
+                             "lossLeft": E.r(daily * loss * season["daysLeft"])})
+    return {"lossPct": round(loss * 100, 2), "rows": rows, "dailyRevenue": sum(r["dailyRevenue"] for r in rows),
+            "lossPerDay": sum(r["lossPerDay"] for r in rows), "lossSeason": sum(r["lossSeason"] for r in rows),
+            "lossLeft": sum(r["lossLeft"] for r in rows)}
+
+
+def _rain_find(P: dict, kategori: str, word: str = "", porsi: str | None = None) -> list:
+    return [p for p in P.values() if p.get("active", True) and p.get("kategori") == kategori and word in p.get("nama", "").lower()
+            and (porsi is None or p.get("porsi") == porsi)]
+
+
+def _rain_option(promo: dict, prof: dict, area: str, s: dict, P: dict, a: date, b: date, rows: list, hist: list, label: str) -> dict | None:
+    """Hitung satu usulan dengan mesin yang sama dengan kalkulator, lalu cari tanggal mulai yang tidak bentrok."""
+    promo = {**promo, "platformProfileId": prof["id"], "areas": [area]}
+    prods = {i["productId"] for i in promo["items"]}
+    start = max(today() + timedelta(days=1), a)
+    dur = 14
+    live = sorted((r for r in rows if r["effectiveStatus"] in ("approved", "running") and r["platformProfileId"] == prof["id"]
+                   and area in r["areas"] and prods & set(r["products"])), key=lambda r: r["periodStart"])
+    clashes, moved = [], True
+    while moved and start <= b:
+        moved = False
+        for r in live:
+            if r["periodEnd"] >= start.isoformat() and r["periodStart"] <= (start + timedelta(days=dur - 1)).isoformat():
+                if r["nama"] not in [x["nama"] for x in clashes]:
+                    clashes.append({"nama": r["nama"], "periodEnd": r["periodEnd"]})
+                start = date.fromisoformat(r["periodEnd"]) + timedelta(days=1)
+                moved = True
+    late = start > b
+    if late:
+        start = max(today() + timedelta(days=1), a)
+    promo["periodStart"], promo["periodEnd"] = start.isoformat(), min(b, start + timedelta(days=27)).isoformat() if not late else (start + timedelta(days=13)).isoformat()
+    pf = {**prof, "_asOf": promo["periodStart"]}
+    try:
+        o = E.run(promo, P, pf, area, s, baseline_for(s, prof["id"], area), hist)
+    except E.CalcError:
+        return None
+    adv = advice_for(promo, o, prof.get("channelType"))
+    if not late and adv.get("rec"):
+        promo["periodEnd"] = min(b, start + timedelta(days=int(adv["rec"]) - 1)).isoformat()
+    u = o["unit"]
+    floor = E.floor_pct(prof, {**E.DEFAULT_SETTINGS, **s})
+    return {"label": label, "platformProfileId": prof["id"], "platformLabel": prof["label"], "channelType": prof.get("channelType"),
+            "verified": bool(prof.get("verified")), "listPrice": u["listPrice"], "customerPays": u["customerPays"],
+            "discountTotal": u["discountTotal"], "discountPct": u["discountPct"], "cm": u["cm"], "cmPct": u["cmPct"], "hpp": u["hpp"],
+            "floorPct": floor, "ok": u["cm"] > 0 and u["cmPct"] * 100 >= floor, "health": o["health"]["label"], "gate": o["gate"]["status"],
+            "periodStart": promo["periodStart"], "periodEnd": promo["periodEnd"], "clashes": clashes, "late": late, "promo": promo}
+
+
+def rain_plays(area: str, s: dict, cfg: dict) -> list:
+    P = products_map()
+    profs = {p["id"]: p for p in profiles_map().values() if not p.get("label", "").endswith("(lama)")}
+    off = [p for p in profs.values() if p.get("channelType") == "offline"]
+    food = [p for p in profs.values() if p.get("channelType") == "online_food"]
+    a, b, season = rain_season(cfg)
+    rows, hist = promo_rows(), history_list()
+    dry, wet = season["dryHours"], season["rainHours"]
+    opt = lambda promo, prof, label: _rain_option(promo, prof, area, s, P, a, b, rows, hist, label)
+    sold = lambda prof, *ps: all(E.sells_on(p, prof) and E.list_price(p, prof, area) for p in ps)
+    plays = []
+
+    # A. Sebelum Hujan: naik ke porsi besar di jam kering
+    A = []
+    for big in sorted(_rain_find(P, "reguler", porsi="besar"), key=lambda p: ("mozza" not in p["nama"].lower(), p["nama"])):
+        stem = big["nama"].lower().replace("besar", "").strip()
+        small = next((p for p in _rain_find(P, "reguler", porsi="kecil") if p["nama"].lower().replace("kecil", "").strip() == stem), None)
+        for prof in off:
+            if not sold(prof, big):
+                continue
+            lp = E.list_price(big, prof, area)
+            offrp = min(int(cfg["upsizeOffRp"]), lp - 1)
+            if offrp <= 0:
+                continue
+            o = opt({"nama": f"Sebelum Hujan – {big['nama']}", "objective": "jam_sepi", "objective2": "aov", "mechanism": "happy_hour",
+                     "items": [{"productId": big["id"], "qty": 1}],
+                     "params": {"discountPct": round(offrp / lp * 100, 4), "hourShare": cfg["dryHourSharePct"]},
+                     "description": f"Berlaku pukul {dry}, sebelum jam hujan. Hemat {E.rp(offrp)} untuk porsi besar."}, prof, big["nama"])
+            if not o:
+                continue
+            normal = E.price_point(prof, big["hpp"], lp, 1)["cm"]
+            if small and sold(prof, small):
+                sm = E.price_point(prof, small["hpp"], E.list_price(small, prof, area), 1)["cm"]
+                gain, lost = o["cm"] - sm, normal - o["cm"]
+                o["upsell"] = {"smallName": small["nama"], "smallCm": sm, "gain": gain, "lostPerExisting": lost,
+                               "breakeven": round(lost / gain, 2) if gain > 0 else None}
+                if sm <= 0:
+                    o["note"] = f"{small['nama']} sudah rugi di harga normal, jadi naik porsi justru memperbaiki margin."
+            A.append(o)
+    plays.append({"key": "sebelum_hujan", "title": "Sebelum Hujan", "window": "kering", "hours": dry, "mechanism": "Happy hour naik porsi",
+                  "why": f"Jam {dry} belum hujan dan traffic gerobak masih normal. Pembeli porsi kecil diajak naik ke porsi besar supaya nilai transaksi terkumpul sebelum sore.",
+                  "check": "Promo ini impas kalau jumlah pembeli yang naik porsi minimal sebesar angka impas untuk tiap 1 pembeli porsi besar lama di jam itu.",
+                  "options": A})
+
+    # B. Paket Ngeju Jam Hujan: paket hangat di jam hujan
+    B = []
+    kuah = (_rain_find(P, "kuah_keju", "mozza") or _rain_find(P, "kuah_keju"))[:1]
+    bigm = (_rain_find(P, "reguler", "mozza", "besar") or _rain_find(P, "reguler", porsi="besar"))[:1]
+    dhp = sorted(_rain_find(P, "minuman", "da hong pao"), key=lambda p: p.get("hpp") or 0)[:1]
+    combos = [(bigm + kuah, "Paket Ngeju Jam Hujan")] if kuah and bigm else []
+    if kuah and dhp:
+        combos.append((kuah + dhp, "Paket Ngeju + Da Hong Pao"))
+    for items, nama in combos:
+        for prof in off:
+            if not sold(prof, *items):
+                continue
+            tot = sum(E.list_price(p, prof, area) for p in items)
+            price = tot - int(cfg["bundleOffRp"])
+            if price <= 0 or price >= tot:
+                continue
+            o = opt({"nama": nama, "objective": "aov", "objective2": "jam_sepi", "mechanism": "bundle",
+                     "items": [{"productId": p["id"], "qty": 1} for p in items], "params": {"packagePrice": price},
+                     "description": f"Berlaku pukul {wet} (jam hujan). Paket hangat: {' + '.join(p['nama'] for p in items)}."},
+                    prof, " + ".join(p["nama"] for p in items))
+            if o:
+                B.append(o)
+    plays.append({"key": "paket_ngeju", "title": "Paket Ngeju Jam Hujan", "window": "hujan", "hours": wet, "mechanism": "Bundle / paket",
+                  "why": f"Pembeli yang tetap datang pukul {wet} lebih sedikit, jadi yang dikejar adalah nilai per transaksi dengan menu hangat berbasis keju.",
+                  "check": "Jual sebagai paket, bukan potongan per item, supaya harga satuan tidak ikut turun.", "options": B})
+
+    # C. Stok Hujan: Frozen untuk stok di rumah
+    C = []
+    fz = (_rain_find(P, "frozen", "mozza") or _rain_find(P, "frozen"))[:3]
+    if len(fz) == 3:
+        for prof in off:
+            if not sold(prof, *fz):
+                continue
+            tot = sum(E.list_price(p, prof, area) for p in fz)
+            price = tot - int(cfg["frozenOffRp"])
+            if price <= 0 or price >= tot:
+                continue
+            o = opt({"nama": "Stok Hujan – 3 Pack Frozen", "objective": "aov", "mechanism": "bundle",
+                     "items": [{"productId": p["id"], "qty": 1} for p in fz], "params": {"packagePrice": price},
+                     "description": "Berlaku sepanjang jam buka selama musim hujan. Tiga pack Frozen untuk stok di rumah."},
+                    prof, "3 pack Frozen (" + ", ".join(p["nama"].replace("Frozen ", "") for p in fz) + ")")
+            if o:
+                C.append(o)
+    plays.append({"key": "stok_hujan", "title": "Stok Hujan", "window": "sepanjang", "hours": "Sepanjang jam buka", "mechanism": "Bundle / paket",
+                  "why": "Saat hujan orang malas keluar. Frozen dijual sebagai stok di rumah, dibeli sekali waktu cuaca masih cerah.",
+                  "check": "Hanya di channel yang menjual Frozen.", "options": C})
+
+    # D. Online food: menu paket di harga normal, tanpa diskon dari kantong sendiri
+    D = []
+    if kuah and bigm:
+        for prof in food:
+            if not sold(prof, kuah[0], bigm[0]):
+                continue
+            items = [{"productId": kuah[0]["id"], "qty": 2}, {"productId": bigm[0]["id"], "qty": 1}]
+            tot = 2 * E.list_price(kuah[0], prof, area) + E.list_price(bigm[0], prof, area)
+            o = opt({"nama": "Paket Hujan (harga normal)", "objective": "online", "mechanism": "bundle", "items": items,
+                     "params": {"packagePrice": tot}, "description": f"Menu paket di harga normal untuk jam hujan {wet}. Bukan promo."},
+                    prof, f"2 {kuah[0]['nama']} + {bigm[0]['nama']}")
+            if not o:
+                continue
+            d10 = opt({"nama": "Paket Hujan diskon 10%", "objective": "online", "mechanism": "diskon_persen", "items": items,
+                       "params": {"discountPct": 10}}, prof, "")
+            o["withDiscount10"] = {"customerPays": d10["customerPays"], "cm": d10["cm"], "cmPct": d10["cmPct"], "ok": d10["ok"]} if d10 else None
+            o.pop("promo")
+            D.append(o)
+    plays.append({"key": "paket_hujan_online", "title": "Paket Hujan di online food", "window": "hujan", "hours": wet, "mechanism": "Menu paket, tanpa diskon",
+                  "menuOnly": True,
+                  "why": "Order ojol untuk camilan hangat biasanya naik saat hujan, jadi permintaan sudah datang tanpa diskon. Margin online food tipis karena komisi platform.",
+                  "check": "Pasang sebagai menu paket di harga normal. Diskon hanya kalau dibiayai platform (co-funding).", "options": D})
+    return plays
+
+
+@app.get("/api/rain")
+def get_rain(area: str = "bandung", user=Depends(no_viewer)):
+    """Musim hujan: asumsi, perkiraan dampak ke gerobak, dan usulan promo per jendela jam (dihitung dari HPP dan harga terkini)."""
+    s = get_settings()
+    cfg = rain_cfg(s)
+    area = area if area in AREA_NAMES else "bandung"
+    _, _, season = rain_season(cfg)
+    plays = rain_plays(area, s, cfg)
+    n = sum(1 for p in plays if not p.get("menuOnly") for o in p["options"] if o["ok"])
+    return {"config": cfg, "defaults": RAIN_DEFAULT, "season": season, "impact": rain_impact(cfg, s, season), "area": area,
+            "areaLabel": AREA_NAMES[area], "plays": plays, "okCount": n,
+            "canEdit": bool(user.get("isAdmin") or user.get("perm") == "head"),
+            "notes": ["Jam dan bulan hujan adalah asumsi, bukan data cuaca.",
+                      "Porsi penjualan di jam hujan, peluang hari hujan, dan penurunan saat hujan belum diukur dari POS. Ganti dengan data penjualan per jam bila sudah ada.",
+                      "Semua usulan baru dihitung marginnya. Tetap lewat pengajuan dan Activity Gate sebelum jalan."]}
+
+
+@app.put("/api/rain")
+def put_rain(body: dict, user=Depends(require("head"))):
+    s = get_settings()
+    cur = rain_cfg(s)
+    if body.get("reset"):
+        db.settings.update_one({"_id": "main"}, {"$unset": {"rain": "", "rainMeta": ""}})
+        audit(user, "settings", "Mengembalikan asumsi musim hujan ke bawaan")
+        return get_rain(body.get("area") or "bandung", user)
+    new = {k: cur[k] for k in RAIN_DEFAULT}
+    for k, (lo, hi) in RAIN_LIMITS.items():
+        if k in body and body[k] not in (None, ""):
+            try:
+                v = float(body[k])
+            except (TypeError, ValueError):
+                err(400, f"{RAIN_NAMES[k]}: angka tidak valid.")
+            if not lo <= v <= hi:
+                err(400, f"{RAIN_NAMES[k]} harus di antara {lo} dan {hi}.")
+            new[k] = int(v) if v == int(v) else v
+    for k in ("start", "end"):
+        if body.get(k):
+            try:
+                new[k] = date.fromisoformat(str(body[k])).isoformat()
+            except ValueError:
+                err(400, f"{RAIN_NAMES[k]}: format tanggal harus YYYY-MM-DD.")
+    if new["end"] < new["start"]:
+        err(400, "Tanggal selesai musim harus setelah tanggal mulai.")
+    if (date.fromisoformat(new["end"]) - date.fromisoformat(new["start"])).days > 366:
+        err(400, "Musim hujan maksimal 1 tahun.")
+    if not new["openFrom"] < new["rainFrom"] < new["rainTo"]:
+        err(400, "Urutan jam harus: jam buka, lalu jam hujan mulai, lalu jam hujan selesai.")
+    ch = [f"{RAIN_NAMES[k]} {cur[k]} → {new[k]}" for k in RAIN_DEFAULT if cur[k] != new[k]]
+    if ch:
+        db.settings.update_one({"_id": "main"}, {"$set": {"rain": new, "rainMeta": {"by": user.get("name"), "at": now_iso()}}})
+        audit(user, "settings", "Mengubah asumsi musim hujan", "", "; ".join(ch))
+    return get_rain(body.get("area") or "bandung", user)
+
+
+def bot_rain(ctx: dict, user: dict) -> dict:
+    back = [{"label": "Promo apa yang cocok?", "set": {"intent": "what"}}, {"label": "Kapan waktu terbaiknya?", "set": {"intent": "when"}}]
+    if is_viewer(user):
+        return {"context": ctx, "reply": "Usulan promo musim hujan memuat angka margin, jadi hanya untuk tim yang menghitung promo.", "chips": back[1:]}
+    area = next((x for x in (ctx.get("areas") or []) if x in AREA_NAMES), "bandung")
+    r = get_rain(area, user)
+    se, im = r["season"], r["impact"]
+    lines = [f"Asumsi musim hujan {T.fmt_range(date.fromisoformat(se['start']), date.fromisoformat(se['end']))}, hujan pukul {se['rainHours']}. "
+             f"Dengan asumsi sekarang, penjualan gerobak turun sekitar **{im['lossPct']:g}%**"
+             + (f" (±{E.rp(im['lossPerDay'])} per hari)." if im["lossPerDay"] else ".")]
+    for p in r["plays"]:
+        ok = [o for o in p["options"] if o["ok"]] if not p.get("menuOnly") else p["options"]
+        if not ok:
+            continue
+        o = ok[0]
+        lines.append(f"**{p['title']}** ({p['hours']}): {o['label']} {E.rp(o['customerPays'])}, CM {E.rp(o['cm'])} ({o['cmPct'] * 100:.1f}%)"
+                     + (" — tanpa diskon." if p.get("menuOnly") else "."))
+    lines.append(f"Angka untuk {r['areaLabel']}. Jam dan besar dampak hujan masih asumsi, belum dari data POS.")
+    return {"context": ctx, "reply": "\n\n".join(lines), "link": {"to": "/hujan", "label": "Buka Musim hujan"}, "chips": back}
 
 
 # ---------------------------------------------------------------------------

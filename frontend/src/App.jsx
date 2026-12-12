@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Home as HomeI, Calculator as CalcI, Sparkles, Library as LibI, MoreHorizontal, Package, Store, Settings as SetI, LogOut, CalendarDays, Bot, GraduationCap, History as HistI, BarChart3, BadgeDollarSign, Presentation } from "lucide-react";
+import { Home as HomeI, Calculator as CalcI, Sparkles, Library as LibI, MoreHorizontal, Package, Store, Settings as SetI, LogOut, CalendarDays, Bot, GraduationCap, History as HistI, BarChart3, BadgeDollarSign, Presentation, CloudRain } from "lucide-react";
 import { api, setToken, getToken } from "./lib";
 import { Loader, useToast, Sheet } from "./ui";
 import Login from "./pages/Login";
@@ -21,6 +21,7 @@ import Plan from "./pages/Plan";
 import Performance from "./pages/Performance";
 import Pricing from "./pages/Pricing";
 import Direksi from "./pages/Direksi";
+import Rain from "./pages/Rain";
 
 function useHash() {
   const [h, setH] = useState(window.location.hash.slice(1) || "/");
@@ -44,6 +45,7 @@ const MORE = [
   { to: "/asisten", label: "Asisten promo", short: "Asisten", icon: Bot },
   { to: "/performa", label: "Performa promo", short: "Performa", icon: BarChart3 },
   { to: "/direksi", label: "Report Direksi", short: "Direksi", icon: Presentation, headOnly: true },
+  { to: "/hujan", label: "Musim hujan", short: "Hujan", icon: CloudRain, noDesk: true },
   { to: "/belajar", label: "Data belajar", short: "Belajar", icon: GraduationCap },
   { to: "/produk", label: "Produk & HPP", short: "Produk", icon: Package },
   { to: "/harga", label: "Harga jual sehat", short: "Harga", icon: BadgeDollarSign, noDesk: true },
@@ -93,6 +95,7 @@ function Main() {
     case "/harga": page = <Pricing {...props} />; break;
     case "/performa": page = <Performance {...props} />; break;
     case "/direksi": page = <Direksi />; break;
+    case "/hujan": page = <Rain {...props} />; break;
     case "/rencana": page = <Plan {...props} />; break;
     case "/riwayat": page = <HistoryPage {...props} />; break;
     case "/library": page = <Library {...props} />; break;
@@ -103,15 +106,15 @@ function Main() {
     default: page = <Home {...props} />;
   }
   const viewer = !st.user.isAdmin && st.user.perm === "viewer";
-  const HIDE = viewer ? ["/hitung", "/rekomendasi", "/settings", "/riwayat", "/harga"] : [];
+  const HIDE = viewer ? ["/hitung", "/rekomendasi", "/settings", "/riwayat", "/harga", "/hujan"] : [];
   const nav = NAV.filter((n) => !HIDE.includes(n.to));
   const isHead = st.user.isAdmin || st.user.perm === "head";
   const moreNav = MORE.filter((n) => !HIDE.includes(n.to) && (!n.headOnly || isHead));
   if (path === "/direksi" && !isHead) page = <div className="card p-6 text-[15px]">Report Direksi hanya untuk Marketing Manager.</div>;
-  if (viewer && ["/hitung", "/rekomendasi", "/riwayat", "/rencana", "/harga"].includes(path)) {
+  if (viewer && ["/hitung", "/rekomendasi", "/riwayat", "/rencana", "/harga", "/hujan"].includes(path)) {
     page = <div className="card p-6 text-[15px]">Halaman ini hanya untuk tim yang menghitung promo. Sebagai Viewer, Anda bisa melihat promo di Library dan Kalender.</div>;
   }
-  const active = (to) => (to === "/" ? path === "/" : path === to || (to === "/library" && path === "/promo") || (to === "/kalender" && path === "/rencana") || (to === "/produk" && path === "/harga"));
+  const active = (to) => (to === "/" ? path === "/" : path === to || (to === "/library" && path === "/promo") || (to === "/kalender" && (path === "/rencana" || path === "/hujan")) || (to === "/produk" && path === "/harga"));
 
   return (
     <div className="min-h-screen pb-24 xl:pb-10 overflow-x-clip">

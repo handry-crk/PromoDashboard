@@ -857,3 +857,72 @@ def test_report_direksi():
     assert j["app"] == "promo" and j["granularity"] == "month" and j["period"]["running"] is True and j["notes"]["issues"] == "Stok mozza"
     assert {"key", "label", "unit", "agg", "better", "value", "prev", "target", "partial", "note"} <= set(j["metrics"][0])
     assert [x["value"] for x in j["metrics"]] == [x["value"] for x in d["metrics"]]
+
+
+def test_rain_season():
+    from datetime import date, timedelta
+    for col in db.list_collection_names():
+        db[col].drop()
+    ha = c.post("/api/auth/register", json={"name": "Handry", "pin": "1234", "email": "handry@citarasakuliner.com"}).json()["token"]
+    c.post("/api/seed/crk", headers=H(ha))
+    d = c.get("/api/rain?area=bandung", headers=H(ha)).json()
+    assert d["season"]["rainHours"] == "15.00–21.00" and d["season"]["dryHours"] == "11.00–15.00" and d["season"]["days"] == 90
+    # 50% penjualan di jam hujan × hujan 1 dari 2 hari × turun 30% = 7,5%
+    im = d["impact"]
+    assert im["lossPct"] == 7.5 and im["dailyRevenue"] == 132_804_000 + 303_082_800 and im["lossPerDay"] == round(132_804_000 * .075) + round(303_082_800 * .075)
+    P = {p["key"]: p for p in d["plays"]}
+    assert list(P) == ["sebelum_hujan", "paket_ngeju", "stok_hujan", "paket_hujan_online"]
+    a = next(o for o in P["sebelum_hujan"]["options"] if o["label"] == "Cimol Mozza Besar" and o["platformProfileId"] == "offline_gerobak")
+    assert (a["listPrice"], a["customerPays"], a["cm"]) == (20000, 18000, 18000 - 10080) and a["ok"] and a["promo"]["mechanism"] == "happy_hour"
+    assert a["upsell"]["gain"] == (18000 - 10080) - (10000 - 5004) and a["upsell"]["breakeven"] == round(2000 / a["upsell"]["gain"], 2)
+    b = next(o for o in P["paket_ngeju"]["options"] if o["platformProfileId"] == "offline_gerobak")
+    assert (b["listPrice"], b["customerPays"], b["cm"]) == (35000, 32000, 32000 - 10080 - 8245) and b["promo"]["params"]["packagePrice"] == 32000
+    # minuman tidak dijual di gerobak, Frozen hanya di kios
+    assert all(o["platformProfileId"] == "offline_kios" for o in P["paket_ngeju"]["options"] if "Da Hong Pao" in o["label"])
+    f = P["stok_hujan"]["options"]
+    assert [o["platformProfileId"] for o in f] == ["offline_kios"] and (f[0]["listPrice"], f[0]["customerPays"]) == (78000, 72000)
+    # online food: menu harga normal, tanpa usulan promo; diskon 10% dari kantong sendiri di bawah batas
+    g = next(o for o in P["paket_hujan_online"]["options"] if o["platformProfileId"] == "gofood")
+    assert P["paket_hujan_online"]["menuOnly"] and "promo" not in g and g["discountTotal"] == 0
+    assert g["withDiscount10"]["cm"] < g["cm"] and not g["withDiscount10"]["ok"]
+    # usulan bisa langsung disimpan sebagai draft dengan hitungan yang sama
+    p = c.post("/api/promos", headers=H(ha), json=b["promo"])
+    assert p.status_code == 200 and p.json()["summary"]["bandung"]["cm"] == b["cm"]
+    # promo berjalan di channel + produk yang sama: tanggal mulai digeser ke setelahnya
+    t0 = date.today()
+    bk = next(o for o in P["paket_ngeju"]["options"] if o["platformProfileId"] == "offline_kios" and "Da Hong Pao" not in o["label"])
+    assert not bk["clashes"]
+    run = c.post("/api/promos/run-now", headers=H(ha), json={"promo": {**bk["promo"], "nama": "Paket Jalan"}, "startDate": t0.isoformat(), "days": 10})
+    assert run.status_code == 200, run.text
+    d2 = c.get("/api/rain?area=bandung", headers=H(ha)).json()
+    b2 = next(o for o in d2["plays"][1]["options"] if o["platformProfileId"] == "offline_kios" and "Da Hong Pao" not in o["label"])
+    assert b["clashes"] and b["clashes"][0]["nama"] == "Mozza Duo" and b["periodStart"] == "2027-01-01"   # gerobak: menunggu Mozza Duo selesai
+    assert "Paket Jalan" in [x["nama"] for x in b2["clashes"]] and b2["periodStart"] > (t0 + timedelta(days=9)).isoformat()
+    # asumsi: hanya Marketing Manager yang bisa mengubah, dan tercatat di Riwayat
+    assert c.put("/api/rain", headers=H(ha), json={"dropPct": 150}).status_code == 400
+    assert c.put("/api/rain", headers=H(ha), json={"rainFrom": 22, "rainTo": 21}).status_code == 400
+    u = c.put("/api/rain", headers=H(ha), json={"sharePct": 60, "rainDayPct": 40, "dropPct": 25, "rainFrom": 14, "upsizeOffRp": 1000, "area": "jakarta"})
+    assert u.status_code == 200
+    j = u.json()
+    assert j["impact"]["lossPct"] == 6.0 and j["season"]["dryHours"] == "11.00–14.00" and j["area"] == "jakarta" and j["config"]["custom"]
+    aj = next(o for o in j["plays"][0]["options"] if o["label"] == "Cimol Mozza Besar")
+    assert (aj["listPrice"], aj["customerPays"]) == (22000, 21000)
+    log = c.get("/api/audit?q=musim hujan", headers=H(ha)).json()["rows"]
+    assert log and "Porsi penjualan di jam hujan 50 → 60" in log[0]["detail"]
+    cal = c.get("/api/calendar?start=2027-01-01&end=2027-01-31", headers=H(ha)).json()
+    assert any(m["label"].startswith("Musim hujan (hujan 14.00") and m["type"] == "musim" for m in cal["moments"])
+    r = c.put("/api/rain", headers=H(ha), json={"reset": True}).json()
+    assert r["impact"]["lossPct"] == 7.5 and not r["config"]["custom"]
+    # asisten
+    bot = c.post("/api/bot", headers=H(ha), json={"message": "musim hujan enaknya promo apa?"}).json()
+    assert bot["link"]["to"] == "/hujan" and "Sebelum Hujan" in bot["reply"] and "7.5%" in bot["reply"]
+    # viewer tidak melihat angka margin
+    r2 = c.post("/api/members", headers=H(ha), json={"name": "Vina", "email": "vina@citarasakuliner.com", "role": "viewer"}).json()
+    tv = c.post("/api/auth/setup", json={"token": r2["setupToken"], "pin": "5555"}).json()["token"]
+    assert c.get("/api/rain", headers=H(tv)).status_code == 403
+    assert "margin" in c.post("/api/bot", headers=H(tv), json={"message": "promo musim hujan"}).json()["reply"]
+    # planner bisa melihat, tidak bisa mengubah asumsi
+    r3 = c.post("/api/members", headers=H(ha), json={"name": "Pita", "email": "pita@citarasakuliner.com", "role": "planner"}).json()
+    tp = c.post("/api/auth/setup", json={"token": r3["setupToken"], "pin": "6666"}).json()["token"]
+    assert c.get("/api/rain", headers=H(tp)).json()["canEdit"] is False
+    assert c.put("/api/rain", headers=H(tp), json={"dropPct": 10}).status_code == 403
