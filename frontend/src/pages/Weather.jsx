@@ -40,9 +40,9 @@ export function RainHomeCard() {
         <div className="font-extrabold">{alerts.length ? "Hujan di jam promo" : "Jam promo diprakirakan kering"}</div>
         {alerts.length ? alerts.map((x) => (
           <div key={x.a + x.i} className="text-[13.5px] text-ink/75">
-            <b>{DAY[x.i]}</b> di {x.label}: {x.d.rainyPoints} dari {x.d.points} titik{x.d.firstRain != null ? `, mulai ±${hh(x.d.firstRain)}` : ""}. Siapkan Paket Ngeju Jam Hujan.
+            <b>{DAY[x.i]}</b> di {x.label}: hujan sekitar {x.d.window} ({x.d.rainyPoints}/{x.d.points} titik). Siapkan Paket Ngeju Jam Hujan.
           </div>
-        )) : <div className="text-[13.5px] text-ink/70">Hari ini dan besok, jam {w.window} kering di sebagian besar titik. Dorong traffic gerobak seperti biasa.</div>}
+        )) : <div className="text-[13.5px] text-ink/70">Hari ini dan besok, jam buka diprakirakan kering di sebagian besar titik. Dorong traffic gerobak seperti biasa.</div>}
         <div className="text-[11.5px] text-ink/45 mt-1">{w.attribution}</div>
       </div>
     </a>
@@ -71,7 +71,7 @@ export function RainForecast({ area, canEdit }) {
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <div className="font-extrabold text-[17px]">Prakiraan hujan, {A.label}</div>
-          <div className="text-[12.5px] text-ink/55">{pts.length} titik acuan · jam promo {w.window} · diperbarui tiap jam
+          <div className="text-[12.5px] text-ink/55">{pts.length} titik acuan · jam hujan musim {A.window} ({A.rainSource === "prakiraan" ? "dari prakiraan" : "asumsi"}) · diperbarui tiap jam
             {w.fetchedAt ? ` · terakhir ${new Date(w.fetchedAt).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })}` : ""}</div>
         </div>
         <div className="flex gap-2">
@@ -89,14 +89,15 @@ export function RainForecast({ area, canEdit }) {
                 <div className="text-[12px] font-bold text-ink/60">{DAY[i]} · {dayName(d.date)}</div>
                 <div className="flex items-center gap-1.5 mt-0.5 font-extrabold text-[15px]" style={{ color: d.rainy ? "#2F4F6B" : "#8A5A12" }}>
                   {d.rainy ? <CloudRain size={16} /> : <Sun size={16} />}{d.rainy ? "Hujan" : "Kering"}</div>
-                <div className="text-[12px] text-ink/65 num">{d.rainyPoints}/{d.points} titik{d.firstRain != null ? ` · ±${hh(d.firstRain)}` : ""}</div>
+                <div className="text-[12px] text-ink/65 num">{d.rainy ? d.window : "Jam buka kering"}</div>
+                <div className="text-[11.5px] text-ink/50 num">{d.rainyPoints}/{d.points} titik hujan</div>
               </button>
             ))}
           </div>
           <p className="text-[13.5px] text-ink/75">
             {A.days[day].rainy
-              ? `Jalankan menu jam hujan (Paket Ngeju) mulai ${A.days[day].firstRain != null ? hh(A.days[day].firstRain) : "sore"}, dan dorong promo Sebelum Hujan sampai jam itu.`
-              : `Jam ${w.window} diprakirakan kering di sebagian besar titik. Tidak perlu menu jam hujan; jualan gerobak normal.`}
+              ? `Hujan sekitar ${A.days[day].window}. Jalankan menu jam hujan (Paket Ngeju) mulai ${hh(A.days[day].firstRain)}, dan dorong promo Sebelum Hujan sampai jam itu.`
+              : `Jam buka diprakirakan kering di sebagian besar titik. Tidak perlu menu jam hujan; jualan gerobak normal.`}
           </p>
           <div className="overflow-x-auto -mx-1 px-1">
             <table className="text-[11.5px] border-separate" style={{ borderSpacing: 2 }}>
@@ -107,7 +108,8 @@ export function RainForecast({ area, canEdit }) {
                   <tr key={p.id}>
                     <td className="pr-2 whitespace-nowrap text-ink/75 sticky left-0 bg-paper max-w-[130px] truncate">{p.name}</td>
                     {p.days[day].hours.map((x) => {
-                      const inWin = x.h >= parseInt(w.window) && x.h < parseInt(w.window.split("–")[1]);
+                      const dw = A.days[day];
+                      const inWin = dw.rainy ? x.h >= dw.firstRain && x.h <= dw.lastRain : false;
                       return <td key={x.h} title={`${p.name} ${hh(x.h)}: ${x.mm ?? "–"} mm, peluang ${x.prob ?? "–"}%`}
                         className={`w-4 h-5 rounded-[3px] ${inWin ? "outline outline-1 outline-[#2F4F6B]/25" : ""} ${x.past ? "opacity-40" : ""}`} style={{ background: cell(x) }} />;
                     })}
@@ -120,11 +122,11 @@ export function RainForecast({ area, canEdit }) {
             {[["#F3EEE3", "Kering"], ["#C9D6E1", "Mungkin"], ["#8FA9C0", "Hujan ringan"], ["#557795", "Sedang"], ["#2F4F6B", "Lebat"]].map(([c, l]) => (
               <span key={l} className="inline-flex items-center gap-1"><i className="inline-block w-3 h-3 rounded-[3px] border border-line" style={{ background: c }} />{l}</span>
             ))}
-            <span>Garis tipis = jam promo · pudar = sudah lewat</span>
+            <span>Garis tipis = jam hujan area · pudar = sudah lewat</span>
           </div>
         </>
       )}
-      <p className="text-[11.5px] text-ink/45">{w.attribution}. Titik dihitung hujan bila ≥ {w.rule.minHours} jam hujan (≥ {w.rule.mm} mm/jam atau peluang ≥ {w.rule.prob}%) di jam promo; area dihitung hujan bila ≥ {w.rule.areaShare}% titik hujan.</p>
+      <p className="text-[11.5px] text-ink/45">{w.attribution}. Satu jam dihitung hujan bila ≥ {w.rule.mm} mm atau peluang ≥ {w.rule.prob}%. Jam hujan area = jam ketika ≥ {w.rule.areaShare}% titik hujan (minimal {w.rule.minHours} jam, antara jam buka dan {w.closeAt}.00). Jam hujan musim = median {w.rule.logDays} hari terakhir, setelah ada ≥ {w.rule.minDays} hari hujan.</p>
 
       <Sheet open={!!edit} onClose={() => setEdit(null)} title="Titik acuan cuaca" wide>
         {edit && (

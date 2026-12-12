@@ -1952,7 +1952,8 @@ def calendar(start: str = "", end: str = "", user=Depends(current_user)):
     moments = moments_between(ds, de, s)
     rc = rain_cfg(s)
     if rc["end"] >= ds.isoformat() and rc["start"] <= de.isoformat():
-        moments.append({"date": rc["start"], "end": rc["end"], "label": f"Musim hujan (hujan {hh(rc['rainFrom'])}–{hh(rc['rainTo'])})", "type": "musim"})
+        re_ = rain_effective(rc, "bandung")
+        moments.append({"date": rc["start"], "end": rc["end"], "label": f"Musim hujan (hujan {hh(re_['rainFrom'])}–{hh(re_['rainTo'])})", "type": "musim"})
         moments.sort(key=lambda x: x["date"])
     return {"start": ds.isoformat(), "end": de.isoformat(), "promos": vis, "conflicts": conflicts, "moments": moments}
 
@@ -2999,6 +3000,7 @@ RAIN_NAMES = {"start": "Mulai musim", "end": "Selesai musim", "openFrom": "Jam b
 def rain_cfg(s: dict) -> dict:
     cfg = {**RAIN_DEFAULT, **{k: v for k, v in (s.get("rain") or {}).items() if k in RAIN_DEFAULT}}
     cfg["custom"] = bool(s.get("rain"))
+    cfg["follow"] = bool(s.get("rainFollow", True))
     cfg["updatedBy"], cfg["updatedAt"] = (s.get("rainMeta") or {}).get("by"), (s.get("rainMeta") or {}).get("at")
     return cfg
 
@@ -3201,15 +3203,22 @@ def rain_plays(area: str, s: dict, cfg: dict) -> list:
 def get_rain(area: str = "bandung", user=Depends(no_viewer)):
     """Musim hujan: asumsi, perkiraan dampak ke gerobak, dan usulan promo per jendela jam (dihitung dari HPP dan harga terkini)."""
     s = get_settings()
-    cfg = rain_cfg(s)
     area = area if area in AREA_NAMES else "bandung"
+    base = rain_cfg(s)
+    if base["follow"]:
+        try:
+            wx_view(base)          # perbarui catatan prakiraan (pakai cache 60 menit)
+        except Exception as e:  # pragma: no cover
+            log.warning("Prakiraan untuk jam hujan gagal: %s", e)
+    cfg = rain_effective(base, area)
     _, _, season = rain_season(cfg)
     plays = rain_plays(area, s, cfg)
     n = sum(1 for p in plays if not p.get("menuOnly") for o in p["options"] if o["ok"])
     return {"config": cfg, "defaults": RAIN_DEFAULT, "season": season, "impact": rain_impact(cfg, s, season), "area": area,
             "areaLabel": AREA_NAMES[area], "plays": plays, "okCount": n,
             "canEdit": bool(user.get("isAdmin") or user.get("perm") == "head"),
-            "notes": ["Jam dan bulan hujan adalah asumsi, bukan data cuaca.",
+            "notes": [("Jam hujan mengikuti prakiraan cuaca (median hari hujan 30 hari terakhir). Bulan musim hujan tetap asumsi."
+                       if cfg["rainSource"] == "prakiraan" else "Jam dan bulan hujan adalah asumsi, bukan data cuaca."),
                       "Porsi penjualan di jam hujan, peluang hari hujan, dan penurunan saat hujan belum diukur dari POS. Ganti dengan data penjualan per jam bila sudah ada.",
                       "Semua usulan baru dihitung marginnya. Tetap lewat pengajuan dan Activity Gate sebelum jalan."]}
 
@@ -3219,7 +3228,7 @@ def put_rain(body: dict, user=Depends(require("head"))):
     s = get_settings()
     cur = rain_cfg(s)
     if body.get("reset"):
-        db.settings.update_one({"_id": "main"}, {"$unset": {"rain": "", "rainMeta": ""}})
+        db.settings.update_one({"_id": "main"}, {"$unset": {"rain": "", "rainMeta": "", "rainFollow": ""}})
         audit(user, "settings", "Mengembalikan asumsi musim hujan ke bawaan")
         return get_rain(body.get("area") or "bandung", user)
     new = {k: cur[k] for k in RAIN_DEFAULT}
@@ -3245,6 +3254,9 @@ def put_rain(body: dict, user=Depends(require("head"))):
     if not new["openFrom"] < new["rainFrom"] < new["rainTo"]:
         err(400, "Urutan jam harus: jam buka, lalu jam hujan mulai, lalu jam hujan selesai.")
     ch = [f"{RAIN_NAMES[k]} {cur[k]} → {new[k]}" for k in RAIN_DEFAULT if cur[k] != new[k]]
+    if "follow" in body and bool(body["follow"]) != cur["follow"]:
+        db.settings.update_one({"_id": "main"}, {"$set": {"rainFollow": bool(body["follow"])}})
+        audit(user, "settings", "Jam hujan " + ("mengikuti prakiraan cuaca" if body["follow"] else "memakai asumsi manual"))
     if ch:
         db.settings.update_one({"_id": "main"}, {"$set": {"rain": new, "rainMeta": {"by": user.get("name"), "at": now_iso()}}})
         audit(user, "settings", "Mengubah asumsi musim hujan", "", "; ".join(ch))
@@ -3258,7 +3270,8 @@ def bot_rain(ctx: dict, user: dict) -> dict:
     area = next((x for x in (ctx.get("areas") or []) if x in AREA_NAMES), "bandung")
     r = get_rain(area, user)
     se, im = r["season"], r["impact"]
-    lines = [f"Asumsi musim hujan {T.fmt_range(date.fromisoformat(se['start']), date.fromisoformat(se['end']))}, hujan pukul {se['rainHours']}. "
+    src = "menurut prakiraan" if r["config"]["rainSource"] == "prakiraan" else "asumsi"
+    lines = [f"Musim hujan {T.fmt_range(date.fromisoformat(se['start']), date.fromisoformat(se['end']))}, hujan pukul {se['rainHours']} ({src}). "
              f"Dengan asumsi sekarang, penjualan gerobak turun sekitar **{im['lossPct']:g}%**"
              + (f" (±{E.rp(im['lossPerDay'])} per hari)." if im["lossPerDay"] else ".")]
     for p in r["plays"]:
@@ -3274,8 +3287,8 @@ def bot_rain(ctx: dict, user: dict) -> dict:
         if w["points"]:
             tx = []
             for d_, lbl in zip(ad[:2], ("Hari ini", "Besok")):
-                tx.append(f"{lbl}: hujan di {d_['rainyPoints']} dari {d_['points']} titik pada jam {w['window']}"
-                          + (f", mulai sekitar {hh(d_['firstRain'])}" if d_["firstRain"] is not None else ""))
+                tx.append(f"{lbl}: hujan sekitar {d_['window']} ({d_['rainyPoints']} dari {d_['points']} titik)" if d_["rainy"]
+                          else f"{lbl}: jam buka diprakirakan kering")
             lines.insert(1, "Prakiraan cuaca " + r["areaLabel"] + " — " + "; ".join(tx) + ".")
     except Exception:
         pass
@@ -3411,6 +3424,9 @@ UPDATES = [
     {"id": "2026-12-12-3", "date": "2026-12-12", "title": "Yang baru",
      "text": "Setiap login, fitur baru yang belum Anda lihat muncul di sini. Daftar lengkapnya ada di menu Lainnya → Yang baru.",
      "to": "/update", "hide": ["head", "data"]},
+    {"id": "2026-12-12-6", "date": "2026-12-12", "title": "Jam hujan mengikuti prakiraan",
+     "text": "Jam hujan di Musim hujan tidak lagi tetap 15.00–21.00. Jam mulai dan selesai diambil dari median hari hujan menurut prakiraan per area, dan jam promo Sebelum Hujan dan Paket Ngeju ikut menyesuaikan. Asumsi manual tetap jadi cadangan dan bisa dipakai lagi lewat Ubah asumsi.",
+     "to": "/hujan", "hide": ["viewer"]},
     {"id": "2026-12-12-5", "date": "2026-12-12", "title": "Prakiraan hujan nyata (uji coba)",
      "text": "Halaman Musim hujan dan Beranda sekarang menampilkan prakiraan hujan per jam 3 hari ke depan dari 6 titik di Bandung Raya dan 9 titik di Jabodetabek, plus tanda kapan Paket Ngeju sebaiknya dijalankan. Sumber: Open-Meteo, masih uji coba.",
      "to": "/hujan"},
@@ -3540,6 +3556,8 @@ def wx_points(s: dict | None = None) -> list:
 
 def wx_fetch(points: list) -> list:
     """Satu panggilan untuk semua titik. Dipisah supaya bisa diganti di tes."""
+    if os.getenv("WEATHER_ENABLED", "true").lower() in ("0", "false", "no"):
+        raise RuntimeError("Data cuaca dimatikan (WEATHER_ENABLED=false)")
     import httpx
     params = {"latitude": ",".join(f"{p['lat']:.4f}" for p in points), "longitude": ",".join(f"{p['lon']:.4f}" for p in points),
               "hourly": "precipitation,precipitation_probability", "timezone": "Asia/Jakarta", "forecast_days": WX_DAYS}
@@ -3577,10 +3595,44 @@ def wx_is_rain(mm, prob) -> bool:
     return (mm or 0) >= WX_RAIN_MM or (prob or 0) >= WX_RAIN_PROB
 
 
+WX_CLOSE = 22              # jam tutup gerobak/kios untuk membaca prakiraan
+WX_LOG_DAYS = 30           # jam hujan musim = median hari hujan 30 hari terakhir (termasuk prakiraan 3 hari ke depan)
+WX_MIN_DAYS = 2            # minimal hari hujan tercatat sebelum asumsi manual diganti prakiraan
+
+
+def wx_area_window(hours_share: dict, open_from: int):
+    """Jam dengan ≥ WX_AREA_SHARE% titik hujan → rentang jam hujan area (dari jam pertama sampai jam terakhir + 1)."""
+    hs = sorted(h for h, sh in hours_share.items() if open_from <= h < WX_CLOSE and sh >= WX_AREA_SHARE)
+    if len(hs) < WX_MIN_HOURS:
+        return None
+    return {"from": hs[0], "to": hs[-1] + 1, "hours": len(hs)}
+
+
+def rain_effective(cfg: dict, area: str) -> dict:
+    """Jam hujan yang dipakai: median dari prakiraan (bila 'ikuti prakiraan' aktif dan datanya cukup), selain itu asumsi manual."""
+    out = {**cfg, "manualFrom": cfg["rainFrom"], "manualTo": cfg["rainTo"], "rainSource": "asumsi", "basis": None}
+    if not cfg.get("follow"):
+        return out
+    lo, hi = (today() - timedelta(days=WX_LOG_DAYS)).isoformat(), (today() + timedelta(days=WX_DAYS - 1)).isoformat()
+    rows = list(db.wxlog.find({"area": area, "date": {"$gte": lo, "$lte": hi}}))
+    wet = sorted((r for r in rows if r.get("rainy") and r.get("from") is not None), key=lambda r: r["date"])
+    out["basis"] = {"days": len(rows), "rainyDays": len(wet), "need": WX_MIN_DAYS,
+                    "first": wet[0]["date"] if wet else None, "last": wet[-1]["date"] if wet else None}
+    if len(wet) < WX_MIN_DAYS:
+        return out
+    import statistics
+    f = int(round(statistics.median(r["from"] for r in wet)))
+    t = int(round(statistics.median(r["to"] for r in wet)))
+    f = max(int(cfg["openFrom"]) + 1, min(f, 23))
+    t = max(f + 1, min(t, 24))
+    out.update({"rainFrom": f, "rainTo": t, "rainSource": "prakiraan"})
+    return out
+
+
 def wx_view(cfg: dict, force: bool = False) -> dict:
     pts = wx_points()
     raw = wx_raw(force)
-    rf, rt = int(cfg["rainFrom"]), int(cfg["rainTo"])
+    op = int(cfg["openFrom"])
     days = [(today() + timedelta(days=i)).isoformat() for i in range(WX_DAYS)]
     now_h = datetime.now(WIB).strftime("%Y-%m-%dT%H:00")
     points = []
@@ -3596,24 +3648,40 @@ def wx_view(cfg: dict, force: bool = False) -> dict:
         pdays = []
         for day in days:
             hrs = per.get(day, [])
-            win = [x for x in hrs if rf <= x["h"] < rt]
+            win = [x for x in hrs if op <= x["h"] < WX_CLOSE]
             rain_h = [x["h"] for x in win if x["rain"]]
             pdays.append({"date": day, "hours": hrs, "rainHours": len(rain_h), "firstRain": min(rain_h) if rain_h else None,
-                          "mmWindow": round(sum(x["mm"] or 0 for x in win), 1), "rainy": len(rain_h) >= WX_MIN_HOURS})
+                          "lastRain": max(rain_h) if rain_h else None, "mmWindow": round(sum(x["mm"] or 0 for x in win), 1),
+                          "rainy": len(rain_h) >= WX_MIN_HOURS})
         points.append({**p, "days": pdays})
     areas = {}
     for a in AREA_NAMES:
         ap = [p for p in points if p["area"] == a]
         out = []
         for i, day in enumerate(days):
+            share_h = {}
+            for p in ap:
+                for x in p["days"][i]["hours"]:
+                    share_h[x["h"]] = share_h.get(x["h"], 0) + (1 if x["rain"] else 0)
+            share_h = {h: round(n / len(ap) * 100) for h, n in share_h.items()} if ap else {}
+            w_ = wx_area_window(share_h, op)
             n = sum(1 for p in ap if p["days"][i]["rainy"])
-            first = [p["days"][i]["firstRain"] for p in ap if p["days"][i]["rainy"]]
-            share = round(n / len(ap) * 100) if ap else 0
-            out.append({"date": day, "rainyPoints": n, "points": len(ap), "share": share, "rainy": bool(ap) and share >= WX_AREA_SHARE,
-                        "firstRain": min(first) if first else None})
-        areas[a] = {"label": AREA_NAMES[a], "days": out}
+            out.append({"date": day, "rainyPoints": n, "points": len(ap), "share": round(n / len(ap) * 100) if ap else 0,
+                        "rainy": bool(w_), "firstRain": w_["from"] if w_ else None, "lastRain": (w_["to"] - 1) if w_ else None,
+                        "window": f"{hh(w_['from'])}–{hh(w_['to'])}" if w_ else None})
+            if ap and raw.get("data"):
+                try:
+                    db.wxlog.update_one({"_id": f"{a}:{day}"}, {"$set": {"area": a, "date": day, "rainy": bool(w_),
+                                        "from": w_["from"] if w_ else None, "to": w_["to"] if w_ else None,
+                                        "forecastAt": raw.get("at"), "leadDays": i}}, upsert=True)
+                except Exception:  # pragma: no cover
+                    pass
+        eff = rain_effective(cfg, a)
+        areas[a] = {"label": AREA_NAMES[a], "days": out, "window": f"{hh(eff['rainFrom'])}–{hh(eff['rainTo'])}",
+                    "rainFrom": eff["rainFrom"], "rainTo": eff["rainTo"], "rainSource": eff["rainSource"], "basis": eff["basis"]}
     return {"source": "Open-Meteo", "trial": not WX_KEY, "fetchedAt": raw.get("at"), "error": raw.get("error"), "days": days,
-            "window": f"{hh(rf)}–{hh(rt)}", "rule": {"mm": WX_RAIN_MM, "prob": WX_RAIN_PROB, "minHours": WX_MIN_HOURS, "areaShare": WX_AREA_SHARE},
+            "window": areas["bandung"]["window"], "openFrom": op, "closeAt": WX_CLOSE, "follow": bool(cfg.get("follow")),
+            "rule": {"mm": WX_RAIN_MM, "prob": WX_RAIN_PROB, "minHours": WX_MIN_HOURS, "areaShare": WX_AREA_SHARE, "minDays": WX_MIN_DAYS, "logDays": WX_LOG_DAYS},
             "areas": areas, "points": points,
             "attribution": "Data cuaca: Open-Meteo.com (CC BY 4.0)" + ("" if WX_KEY else " · uji coba paket gratis, untuk evaluasi")}
 

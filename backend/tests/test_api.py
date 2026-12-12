@@ -1045,10 +1045,15 @@ def test_weather_points_forecast():
     w = c.get("/api/weather", headers=H(ha)).json()
     assert calls == [15] and w["trial"] and "Open-Meteo" in w["attribution"] and w["window"] == "15.00–21.00"
     b, j = w["areas"]["bandung"]["days"], w["areas"]["jakarta"]["days"]
-    assert (b[0]["rainyPoints"], b[0]["points"], b[0]["share"], b[0]["rainy"], b[0]["firstRain"]) == (4, 6, 67, True, 16)
-    assert not b[1]["rainy"] and (j[1]["rainyPoints"], j[1]["points"], j[1]["rainy"], j[1]["firstRain"]) == (9, 9, True, 19) and not j[0]["rainy"]
+    # Bandung hari ini: 4 dari 6 titik hujan 16–18 → 67% titik → jam hujan area 16.00–19.00
+    assert (b[0]["rainyPoints"], b[0]["points"], b[0]["rainy"], b[0]["firstRain"], b[0]["window"]) == (4, 6, True, 16, "16.00–19.00")
+    assert not b[1]["rainy"] and b[1]["window"] is None
+    assert (j[1]["rainyPoints"], j[1]["rainy"], j[1]["window"]) == (9, True, "19.00–21.00") and not j[0]["rainy"]
     p0 = w["points"][0]
-    assert p0["days"][0]["rainHours"] == 3 and p0["days"][0]["mmWindow"] == round(3 * 2.0 + 3 * 0.1, 1) and p0["days"][0]["hours"][0]["h"] == 6
+    assert p0["days"][0]["rainHours"] == 3 and p0["days"][0]["mmWindow"] == round(3 * 2.0 + 8 * 0.1, 1) and p0["days"][0]["hours"][0]["h"] == 6
+    # baru 1 hari hujan tercatat per area → jam hujan musim masih asumsi manual
+    assert w["areas"]["bandung"]["rainSource"] == "asumsi" and w["areas"]["bandung"]["window"] == "15.00–21.00"
+    assert w["areas"]["bandung"]["basis"]["rainyDays"] == 1
     # cache: tidak memanggil ulang dalam 60 menit; refresh paksa hanya untuk Manager/Data
     c.get("/api/weather", headers=H(ha))
     assert calls == [15]
@@ -1064,7 +1069,7 @@ def test_weather_points_forecast():
     M.wx_fetch = fake
     db.weather.drop()
     bot = c.post("/api/bot", headers=H(ha), json={"message": "hujan, promo apa?"}).json()
-    assert "Hari ini: hujan di 4 dari 6 titik" in bot["reply"] and "mulai sekitar 16.00" in bot["reply"]
+    assert "Hari ini: hujan sekitar 16.00–19.00 (4 dari 6 titik)" in bot["reply"] and "Besok: jam buka diprakirakan kering" in bot["reply"]
     # ubah titik: validasi, catatan Riwayat, cache ikut berganti
     pts = c.get("/api/weather", headers=H(ha)).json()["points"]
     keep = [{k: p[k] for k in ("id", "area", "name", "lat", "lon")} for p in pts]
@@ -1085,3 +1090,54 @@ def test_weather_points_forecast():
     n = len(calls)
     assert c.get("/api/weather?refresh=true", headers=H(tp)).status_code == 200 and len(calls) == n
     assert c.put("/api/weather/points", headers=H(tp), json={"reset": True}).status_code == 403
+
+
+def test_rain_hours_follow_forecast():
+    from datetime import date, timedelta
+    import app.main as M
+    for col in db.list_collection_names():
+        db[col].drop()
+    ha = c.post("/api/auth/register", json={"name": "Handry", "pin": "1234", "email": "handry@citarasakuliner.com"}).json()["token"]
+    c.post("/api/seed/crk", headers=H(ha))
+    d0 = date.today()
+
+    def fake(points):            # Bandung: hujan 14–17 di semua titik selama 3 hari; Jakarta kering
+        out = []
+        for p in points:
+            t, mm, pr = [], [], []
+            for i in range(3):
+                for h in range(24):
+                    t.append(f"{(d0 + timedelta(days=i)).isoformat()}T{h:02d}:00")
+                    mm.append(3.0 if p["area"] == "bandung" and 14 <= h <= 17 else 0.0)
+                    pr.append(10)
+            out.append({"hourly": {"time": t, "precipitation": mm, "precipitation_probability": pr}})
+        return out
+    M.wx_fetch = fake
+    # catatan lama: 2 hari hujan 16–20 di Bandung → median (14,14,14,16,16 → 14) dan (18,18,18,20,20 → 18)
+    for k, (f, t) in enumerate([(16, 20), (16, 20)]):
+        db.wxlog.insert_one({"_id": f"bandung:old{k}", "area": "bandung", "date": (d0 - timedelta(days=k + 3)).isoformat(), "rainy": True, "from": f, "to": t})
+    db.wxlog.insert_one({"_id": "bandung:tua", "area": "bandung", "date": (d0 - timedelta(days=60)).isoformat(), "rainy": True, "from": 6, "to": 8})  # di luar 30 hari
+    r = c.get("/api/rain?area=bandung", headers=H(ha)).json()
+    cf = r["config"]
+    assert (cf["rainSource"], cf["rainFrom"], cf["rainTo"], cf["manualFrom"], cf["manualTo"]) == ("prakiraan", 14, 18, 15, 21)
+    assert cf["basis"]["rainyDays"] == 5 and r["season"]["rainHours"] == "14.00–18.00" and r["season"]["dryHours"] == "11.00–14.00"
+    assert r["plays"][0]["hours"] == "11.00–14.00" and "pukul 11.00–14.00" in r["plays"][0]["options"][0]["promo"]["description"]
+    assert r["plays"][1]["hours"] == "14.00–18.00" and r["notes"][0].startswith("Jam hujan mengikuti prakiraan")
+    # Jakarta belum punya hari hujan → tetap asumsi manual
+    rj = c.get("/api/rain?area=jakarta", headers=H(ha)).json()
+    assert rj["config"]["rainSource"] == "asumsi" and rj["season"]["rainHours"] == "15.00–21.00"
+    w = c.get("/api/weather", headers=H(ha)).json()
+    assert w["areas"]["bandung"]["window"] == "14.00–18.00" and w["areas"]["jakarta"]["window"] == "15.00–21.00" and w["follow"]
+    cal = c.get(f"/api/calendar?start={d0.isoformat()}&end={(d0 + timedelta(days=7)).isoformat()}", headers=H(ha)).json()
+    assert any("hujan 14.00–18.00" in m["label"] for m in cal["moments"] if m["type"] == "musim") or d0.isoformat() > "2027-02-28"
+    # hujan sebelum jam buka tetap dijaga: jam hujan mulai minimal 1 jam setelah buka
+    c.put("/api/rain", headers=H(ha), json={"openFrom": 14})
+    r2 = c.get("/api/rain?area=bandung", headers=H(ha)).json()["config"]
+    assert r2["rainFrom"] == 15 and r2["rainTo"] == 18
+    c.put("/api/rain", headers=H(ha), json={"openFrom": 11})
+    # matikan "ikuti prakiraan" → kembali ke asumsi manual, tercatat di Riwayat
+    off = c.put("/api/rain", headers=H(ha), json={"follow": False}).json()
+    assert off["config"]["rainSource"] == "asumsi" and off["season"]["rainHours"] == "15.00–21.00" and not off["config"]["follow"]
+    assert any("asumsi manual" in x["action"] for x in c.get("/api/audit?q=Jam hujan", headers=H(ha)).json()["rows"])
+    on = c.put("/api/rain", headers=H(ha), json={"follow": True}).json()
+    assert on["config"]["rainSource"] == "prakiraan"

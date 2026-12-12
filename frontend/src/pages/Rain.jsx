@@ -10,7 +10,7 @@ const WIN = { kering: { icon: Sun, tone: "#B8741A", bg: "#F6E7C8", text: "Jam ke
   sepanjang: { icon: Check, tone: "#2F6B4A", bg: "#DCEADF", text: "Sepanjang hari" } };
 const FIELDS = [
   ["start", "Mulai musim", "date"], ["end", "Selesai musim", "date"],
-  ["openFrom", "Jam buka", "jam"], ["rainFrom", "Hujan mulai", "jam"], ["rainTo", "Hujan selesai", "jam"],
+  ["openFrom", "Jam buka", "jam"], ["rainFrom", "Hujan mulai (manual)", "jam"], ["rainTo", "Hujan selesai (manual)", "jam"],
   ["sharePct", "Porsi penjualan di jam hujan", "%"], ["rainDayPct", "Peluang hari hujan", "%"], ["dropPct", "Penjualan turun saat hujan", "%"],
   ["dryHourSharePct", "Porsi penjualan di jam kering", "%"],
   ["upsizeOffRp", "Hemat naik porsi", "Rp"], ["bundleOffRp", "Hemat paket keju", "Rp"], ["frozenOffRp", "Hemat 3 pack Frozen", "Rp"],
@@ -114,7 +114,7 @@ export default function Rain({ st, reload }) {
   return (
     <div className="space-y-4">
       <Title a="Musim" b="hujan" sub="Asumsi jam hujan, perkiraan dampaknya ke gerobak, dan promo per jendela jam"
-        right={d.canEdit && <button className="btn-soft" aria-label="Ubah asumsi" onClick={() => setEdit({ ...c })}><SlidersHorizontal size={16} />Ubah asumsi</button>} />
+        right={d.canEdit && <button className="btn-soft" aria-label="Ubah asumsi" onClick={() => setEdit({ ...c, rainFrom: c.manualFrom, rainTo: c.manualTo })}><SlidersHorizontal size={16} />Ubah asumsi</button>} />
 
       <div>
       <span className="lbl">Harga dan margin untuk area</span>
@@ -137,6 +137,13 @@ export default function Rain({ st, reload }) {
           </div>
         </div>
         <DayStrip c={c} />
+        <p className="text-[12.5px] text-ink/60 -mt-1">
+          {c.rainSource === "prakiraan"
+            ? <>Jam hujan <b>{se.rainHours}</b> mengikuti prakiraan cuaca: median {c.basis.rainyDays} hari hujan ({fmtDate(c.basis.first)} – {fmtDate(c.basis.last)}). Asumsi manual {String(c.manualFrom).padStart(2, "0")}.00–{String(c.manualTo).padStart(2, "0")}.00 jadi cadangan.</>
+            : c.follow
+              ? <>Memakai asumsi manual {se.rainHours} sampai prakiraan mencatat minimal {c.basis?.need ?? 2} hari hujan di area ini (sekarang {c.basis?.rainyDays ?? 0}).</>
+              : <>Memakai asumsi manual {se.rainHours}. Ikuti prakiraan cuaca bisa dinyalakan di Ubah asumsi.</>}
+        </p>
         <div className="grid sm:grid-cols-3 gap-3">
           <div className="rounded-2xl bg-white/55 border border-line p-3">
             <div className="text-[12.5px] text-ink/60">Penjualan gerobak turun</div>
@@ -203,9 +210,14 @@ export default function Rain({ st, reload }) {
                 </label>
               ))}
             </div>
+            <label className="flex items-start gap-3 rounded-xl border border-line bg-white/55 p-3 cursor-pointer">
+              <input type="checkbox" className="mt-1 w-5 h-5 accent-[#B3261E]" checked={!!edit.follow} onChange={(e) => setEdit({ ...edit, follow: e.target.checked })} />
+              <span><b className="text-[14px]">Jam hujan ikuti prakiraan cuaca</b>
+                <span className="block text-[12.5px] text-ink/60">Jam mulai dan selesai hujan diambil dari median hari hujan 30 hari terakhir per area. Jam hujan di bawah hanya dipakai bila datanya belum cukup.</span></span>
+            </label>
             <p className="text-[12.5px] text-ink/55">Perubahan tercatat di Riwayat perubahan. Jam memakai format 24 jam (15 = 15.00).</p>
             <div className="flex flex-wrap gap-2">
-              <button className="btn-primary" disabled={busy} onClick={() => submit(Object.fromEntries(FIELDS.map(([k]) => [k, edit[k]])))}><Save size={17} />{busy ? "Menyimpan…" : "Simpan asumsi"}</button>
+              <button className="btn-primary" disabled={busy} onClick={() => submit({ ...Object.fromEntries(FIELDS.map(([k]) => [k, edit[k]])), follow: !!edit.follow })}><Save size={17} />{busy ? "Menyimpan…" : "Simpan asumsi"}</button>
               {c.custom && <button className="btn-ghost" disabled={busy} onClick={() => submit({ reset: true })}><RotateCcw size={16} />Kembalikan bawaan</button>}
             </div>
           </div>
