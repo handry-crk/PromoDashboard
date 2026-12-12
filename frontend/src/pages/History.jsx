@@ -3,6 +3,7 @@ import { motion } from "framer-motion";
 import { Tag, Package, Store, Settings as SetI, Users, GraduationCap, CalendarDays, FileUp, Search, Download, Database } from "lucide-react";
 import { api } from "../lib";
 import { Title, Loader, Empty, useToast } from "../ui";
+import { HistoryTabs } from "./Activity";
 
 const ICON = { promo: Tag, produk: Package, platform: Store, settings: SetI, anggota: Users, belajar: GraduationCap, kalender: CalendarDays, file: FileUp };
 const dayKey = (iso) => new Date(iso).toLocaleDateString("id-ID", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
@@ -77,6 +78,7 @@ export default function HistoryPage({ st }) {
           <button className="btn-soft" onClick={exportCsv} disabled={!data.rows.length}><Download size={16} /><span className="hidden sm:inline">Unduh CSV</span></button>
         </div>} />
 
+      {canBackup && <HistoryTabs on="/riwayat" />}
       <div className="card p-3 space-y-3">
         <div className="flex gap-1.5 overflow-x-auto -mx-1 px-1 pb-1">
           {[["", "Semua"], ...Object.entries(cats)].map(([k, l]) => (

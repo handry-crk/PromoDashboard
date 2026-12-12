@@ -175,9 +175,12 @@ def clear_fails(key: str):
     db.login_fails.delete_many({"key": key})
 
 
-def make_session(member: dict) -> str:
+def make_session(member: dict, request: Request | None = None, how: str = "login") -> str:
     tok = secrets.token_urlsafe(32)
     db.sessions.insert_one({"token": tok, "memberId": member["id"], "at": now_iso()})
+    activity(member, how, request)
+    if secrets.randbelow(20) == 0:
+        prune_activity()
     return tok
 
 
@@ -603,7 +606,7 @@ def register(body: dict, request: Request):
     get_settings()
     if not first:
         return {"pending": True, "message": f"Pendaftaran {ROLES[role]} terkirim. Anda bisa login setelah disetujui Marketing Manager."}
-    return {"token": make_session(m), "user": {k: v for k, v in clean(m).items() if k != "pinHash"}}
+    return {"token": make_session(m, request), "user": {k: v for k, v in clean(m).items() if k != "pinHash"}}
 
 
 @app.post("/api/auth/login")
@@ -624,6 +627,7 @@ def login(body: dict, request: Request):
         err(403, "Akun belum diaktifkan. Buka link aktivasi dari Marketing Manager untuk membuat PIN.")
     if not m or not m.get("active", True) or not check_pin(str(body.get("pin") or ""), m.get("pinHash", "")):
         fail(key, ip)
+        activity(m if m else None, "login_gagal", request, detail="PIN salah" if m else "Nama/email tidak dikenal", name=ident[:60])
         err(401, "Nama/email atau PIN salah.")
     clear_fails(key)
     if m.get("status", "approved") == "pending":
@@ -632,7 +636,7 @@ def login(body: dict, request: Request):
         err(403, "Akun belum diaktifkan. Buka link aktivasi dari Marketing Manager untuk membuat PIN.")
     if m.get("status") == "rejected":
         err(403, "Pendaftaran Anda ditolak. Hubungi Marketing Manager.")
-    return {"token": make_session(m), "user": {k: v for k, v in clean(m).items() if k != "pinHash"}}
+    return {"token": make_session(m, request), "user": {k: v for k, v in clean(m).items() if k != "pinHash"}}
 
 
 @app.post("/api/auth/admin-login")
@@ -651,12 +655,15 @@ def admin_login(body: dict, request: Request):
         m = {"id": "admin", "name": "Admin", "role": "head", "isAdmin": True, "active": True, "pinHash": "x$x",
              "createdAt": now_iso(), "hidden": True}
         db.members.insert_one(m)
-    return {"token": make_session(m), "user": {k: v for k, v in clean(m).items() if k != "pinHash"}}
+    return {"token": make_session(m, request), "user": {k: v for k, v in clean(m).items() if k != "pinHash"}}
 
 
 @app.post("/api/auth/logout")
-def logout(authorization: Optional[str] = Header(None)):
+def logout(request: Request, authorization: Optional[str] = Header(None)):
     if authorization:
+        se = db.sessions.find_one({"token": authorization[7:]})
+        if se:
+            activity(db.members.find_one({"id": se["memberId"]}), "logout", request)
         db.sessions.delete_one({"token": authorization[7:]})
     return {"ok": True}
 
@@ -703,7 +710,8 @@ def state(user=Depends(current_user)):
             "products": [({k: v for k, v in enrich_product(p, s).items() if k not in ("hpp", "hppBreakdown", "gmPct")} if viewer
                           else enrich_product(p, s)) for p in products_map().values()],
             "profiles": list(profiles_map().values()), "promos": promos, "members": members,
-            "mechanisms": E.MECHANISMS, "objectives": E.OBJECTIVES, "empty": db.products.count_documents({}) == 0}
+            "mechanisms": E.MECHANISMS, "objectives": E.OBJECTIVES, "empty": db.products.count_documents({}) == 0,
+            "updates": updates_for(user)}
 
 
 # ---------------------------------------------------------------------------
@@ -1617,7 +1625,7 @@ def auth_setup(body: dict, request: Request):
                                            "$unset": {"setupToken": "", "setupExpiresAt": ""}})
     m = db.members.find_one({"id": m["id"]})
     audit(m, "anggota", "Mengaktifkan akun", m["name"], ROLES.get(m["role"], ""))
-    return {"token": make_session(m), "user": {k: v for k, v in clean(m).items() if k not in ("pinHash",)}}
+    return {"token": make_session(m, request, "aktivasi"), "user": {k: v for k, v in clean(m).items() if k not in ("pinHash",)}}
 
 
 PRESET_MEMBERS = [
@@ -2603,6 +2611,9 @@ def backup(user=Depends(require("head", "data"))):
     data["settings"] = public_settings(get_settings())
     data["members"] = [{k: v for k, v in clean(m).items() if k not in ("pinHash", "setupToken")} for m in db.members.find({})]
     data["audit"] = clean(list(db.audit.find({})))
+    data["updates"] = clean(list(db.updates.find({})))
+    data["activity"] = [{k: v for k, v in r.items() if k != "ip" or user.get("isAdmin") or user.get("perm") == "head"}
+                        for r in clean(list(db.activity.find({})))]
     if not (user.get("isAdmin") or user.get("perm") == "head"):
         data.pop("invites", None)                       # link undangan dan link laporan hanya untuk Marketing Manager
         data["settings"].pop("shareToken", None)
@@ -3225,6 +3236,219 @@ def bot_rain(ctx: dict, user: dict) -> dict:
                      + (" — tanpa diskon." if p.get("menuOnly") else "."))
     lines.append(f"Angka untuk {r['areaLabel']}. Jam dan besar dampak hujan masih asumsi, belum dari data POS.")
     return {"context": ctx, "reply": "\n\n".join(lines), "link": {"to": "/hujan", "label": "Buka Musim hujan"}, "chips": back}
+
+
+# ---------------------------------------------------------------------------
+# log aktivitas: login, logout, login gagal, halaman yang dibuka
+# ---------------------------------------------------------------------------
+ACT_TYPES = {"login": "Login", "login_gagal": "Login gagal", "logout": "Logout", "aktivasi": "Aktivasi akun", "halaman": "Buka halaman"}
+ACT_KEEP_DAYS = int(os.getenv("ACTIVITY_KEEP_DAYS", "180"))
+ACT_PAGE_GAP_MIN = 30          # halaman yang sama oleh orang yang sama dicatat sekali per 30 menit
+PAGE_NAMES = {"/": "Beranda", "/hitung": "Kalkulator", "/kalender": "Kalender", "/rekomendasi": "Rekomendasi", "/library": "Library",
+              "/promo": "Detail promo", "/asisten": "Asisten promo", "/performa": "Performa promo", "/direksi": "Report Direksi",
+              "/belajar": "Data belajar", "/produk": "Produk & HPP", "/harga": "Harga jual sehat", "/platform": "Platform & Biaya",
+              "/riwayat": "Riwayat perubahan", "/aktivitas": "Log aktivitas", "/settings": "Settings", "/rencana": "Rencana 3 bulan",
+              "/hujan": "Musim hujan", "/update": "Yang baru"}
+
+
+def device_of(request: Request | None) -> str:
+    ua = (request.headers.get("user-agent", "") if request else "").lower()
+    if not ua:
+        return ""
+    kind = "Tablet" if "ipad" in ua or ("android" in ua and "mobile" not in ua) else "HP" if ("mobile" in ua or "iphone" in ua or "android" in ua) else "Komputer"
+    br = next((n for k, n in (("edg/", "Edge"), ("samsungbrowser", "Samsung Internet"), ("chrome", "Chrome"), ("crios", "Chrome"),
+                              ("firefox", "Firefox"), ("safari", "Safari")) if k in ua), "Browser lain")
+    return f"{kind} · {br}"
+
+
+def activity(member: dict | None, typ: str, request: Request | None = None, page: str = "", detail: str = "", name: str = ""):
+    """Tidak pernah menggagalkan aksi utamanya."""
+    try:
+        m = member or {}
+        db.activity.insert_one({"id": secrets.token_hex(6), "at": now_iso(), "byId": m.get("id"), "byName": m.get("name") or name or "?",
+                                "role": ROLES.get(m.get("role"), "") if m else "", "type": typ, "page": page[:40],
+                                "pageLabel": PAGE_NAMES.get(page, page)[:60] if page else "", "detail": detail[:200],
+                                "device": device_of(request), "ip": client_ip(request) if request else ""})
+        if m.get("id") and typ in ("login", "aktivasi"):
+            db.members.update_one({"id": m["id"]}, {"$set": {"lastLoginAt": now_iso(), "lastSeenAt": now_iso()}})
+        elif m.get("id") and typ == "halaman":
+            db.members.update_one({"id": m["id"]}, {"$set": {"lastSeenAt": now_iso()}})
+    except Exception as e:  # pragma: no cover
+        log.warning("Gagal mencatat aktivitas: %s", e)
+
+
+def prune_activity():
+    try:
+        cut = (datetime.now(timezone.utc) - timedelta(days=ACT_KEEP_DAYS)).isoformat()
+        db.activity.delete_many({"at": {"$lt": cut}})
+    except Exception:  # pragma: no cover
+        pass
+
+
+@app.post("/api/activity/page")
+def act_page(body: dict, request: Request, user=Depends(current_user)):
+    page = "/" + str(body.get("page") or "").strip("/").split("/")[0][:30]
+    if page not in PAGE_NAMES:
+        return {"ok": False}
+    since = (datetime.now(timezone.utc) - timedelta(minutes=ACT_PAGE_GAP_MIN)).isoformat()
+    if not db.activity.find_one({"byId": user["id"], "type": "halaman", "page": page, "at": {"$gte": since}}):
+        activity(user, "halaman", request, page)
+    else:
+        db.members.update_one({"id": user["id"]}, {"$set": {"lastSeenAt": now_iso()}})
+    return {"ok": True}
+
+
+@app.get("/api/activity")
+def list_activity(by: str = "", type: str = "", date_from: str = "", date_to: str = "", limit: int = 200,
+                  user=Depends(require("head", "data"))):
+    """Log aktivitas: siapa login, kapan, dari perangkat apa, dan halaman yang dibuka. Untuk Marketing Manager dan Data & Tech."""
+    def wib_day(ymd, end=False):
+        d = date.fromisoformat(ymd)
+        t = datetime(d.year, d.month, d.day, tzinfo=WIB) + (timedelta(days=1) if end else timedelta())
+        return t.astimezone(timezone.utc).isoformat()
+    q = {}
+    if by:
+        q["byId"] = by
+    if type in ACT_TYPES:
+        q["type"] = type
+    try:
+        rng = {}
+        if date_from:
+            rng["$gte"] = wib_day(date_from)
+        if date_to:
+            rng["$lt"] = wib_day(date_to, True)
+        if rng:
+            q["at"] = rng
+    except ValueError:
+        err(400, "Format tanggal harus YYYY-MM-DD.")
+    all_rows = clean(list(db.activity.find(q).sort("at", -1)))
+    is_head = user.get("isAdmin") or user.get("perm") == "head"
+    for r in all_rows:
+        t = datetime.fromisoformat(r["at"]).astimezone(WIB)
+        r["tanggal"], r["jam"] = t.strftime("%Y-%m-%d"), t.strftime("%H:%M:%S")
+        r["typeLabel"] = ACT_TYPES.get(r["type"], r["type"])
+        if not is_head:
+            r.pop("ip", None)
+    # rekap per orang (dalam filter tanggal, tanpa filter jenis)
+    q2 = {k: v for k, v in q.items() if k != "type"}
+    per = {}
+    for r in db.activity.find(q2):
+        if not r.get("byId"):
+            continue
+        x = per.setdefault(r["byId"], {"logins": 0, "fails": 0, "pages": {}, "days": set()})
+        x["days"].add(datetime.fromisoformat(r["at"]).astimezone(WIB).strftime("%Y-%m-%d"))
+        if r["type"] in ("login", "aktivasi"):
+            x["logins"] += 1
+        elif r["type"] == "login_gagal":
+            x["fails"] += 1
+        elif r["type"] == "halaman":
+            x["pages"][r.get("pageLabel") or r.get("page")] = x["pages"].get(r.get("pageLabel") or r.get("page"), 0) + 1
+    people = []
+    for m in db.members.find({"hidden": {"$ne": True}, "status": {"$nin": ["rejected"]}}):
+        x = per.get(m["id"], {"logins": 0, "fails": 0, "pages": {}, "days": set()})
+        top = sorted(x["pages"].items(), key=lambda kv: -kv[1])[:3]
+        people.append({"id": m["id"], "name": m["name"], "role": ROLES.get(m.get("role"), ""), "status": m.get("status", "approved"),
+                       "lastLoginAt": m.get("lastLoginAt"), "lastSeenAt": m.get("lastSeenAt"), "logins": x["logins"], "fails": x["fails"],
+                       "activeDays": len(x["days"]), "topPages": [{"page": k, "n": v} for k, v in top]})
+    people.sort(key=lambda p: (p["lastSeenAt"] or "", p["name"]), reverse=True)
+    return {"rows": all_rows[:max(1, min(int(limit), 2000))], "total": len(all_rows), "types": ACT_TYPES, "people": people,
+            "keepDays": ACT_KEEP_DAYS, "showIp": bool(is_head)}
+
+
+# ---------------------------------------------------------------------------
+# pembaruan fitur ("Yang baru"): tampil sekali setelah login sampai ditandai sudah dibaca
+# ---------------------------------------------------------------------------
+# id = tanggal-urut. Terbaru di atas. `only` = perm yang melihat (kosong = semua), `hide` = perm yang tidak melihat.
+UPDATES = [
+    {"id": "2026-12-12-2", "date": "2026-12-12", "title": "Yang baru & log aktivitas",
+     "text": "Setiap login, fitur baru yang belum Anda lihat muncul di sini. Marketing Manager dan Data & Tech bisa melihat siapa login, kapan, dari perangkat apa, dan halaman yang dibuka.",
+     "to": "/aktivitas", "only": ["head", "data"]},
+    {"id": "2026-12-12-3", "date": "2026-12-12", "title": "Yang baru",
+     "text": "Setiap login, fitur baru yang belum Anda lihat muncul di sini. Daftar lengkapnya ada di menu Lainnya → Yang baru.",
+     "to": "/update", "hide": ["head", "data"]},
+    {"id": "2026-12-12-1", "date": "2026-12-12", "title": "Musim hujan",
+     "text": "Asumsi jam hujan (15.00–21.00), perkiraan dampaknya ke gerobak, dan usulan promo per jendela jam: Sebelum Hujan, Paket Ngeju Jam Hujan, Stok Hujan, dan Paket Hujan online food. Usulan bisa langsung disimpan sebagai draft.",
+     "to": "/hujan", "hide": ["viewer"]},
+    {"id": "2026-12-10-1", "date": "2026-12-10", "title": "Report Direksi",
+     "text": "Ringkasan bulanan promo dalam bentuk slide, dengan catatan meeting.", "to": "/direksi", "only": ["head"]},
+    {"id": "2026-12-08-1", "date": "2026-12-08", "title": "HPP Oktober 2026",
+     "text": "HPP cimol reguler dan Frozen sudah memakai file HPP Oktober dari Finance. Semua margin dan rekomendasi mengikuti HPP baru.",
+     "to": "/produk", "hide": ["viewer"]},
+    {"id": "2026-11-23-1", "date": "2026-11-23", "title": "Role Data & Tech Manager",
+     "text": "Satu kursi untuk Data & Tech Manager: bisa melihat HPP, Riwayat, backup, dan data belajar.", "to": "/settings", "only": ["head"]},
+    {"id": "2026-11-19-1", "date": "2026-11-19", "title": "Harga jual sehat",
+     "text": "Cek harga jual normal (tanpa promo) per channel: harga impas, harga minimum sehat, dan harga target.",
+     "to": "/harga", "hide": ["viewer"]},
+    {"id": "2026-11-17-1", "date": "2026-11-17", "title": "Performa promo",
+     "text": "Halaman performa dari hasil promo yang sudah diinput: pencapaian, kontribusi, dan promo terbaik.", "to": "/performa"},
+    {"id": "2026-11-16-1", "date": "2026-11-16", "title": "Rencana promo 3 bulan",
+     "text": "Usulan promo per channel dan area untuk 3 bulan ke depan, tanpa bentrok dan dengan jeda 14 hari untuk produk yang sama.",
+     "to": "/rencana", "hide": ["viewer"]},
+    {"id": "2026-11-16-2", "date": "2026-11-16", "title": "Review harga oleh Finance / Cost Control",
+     "text": "Promo diajukan ke Finance / Cost Control untuk direview dan disetujui harganya sebelum jalan.", "to": "/library"},
+]
+UPDATES_FIRST = 5          # akun yang belum pernah membuka "Yang baru" melihat 5 terbaru
+
+
+def update_list(user: dict) -> list:
+    perm = "head" if user.get("isAdmin") else user.get("perm")
+    custom = [{**clean(u), "custom": True} for u in db.updates.find({})]
+    items = [u for u in UPDATES + custom
+             if (not u.get("only") or perm in u["only"]) and perm not in (u.get("hide") or [])]
+    return sorted(items, key=lambda u: (u["date"], u["id"]), reverse=True)
+
+
+def updates_for(user: dict) -> dict:
+    items = update_list(user)
+    m = db.members.find_one({"id": user.get("id")}) or {}
+    seen = set(m.get("updatesSeen") or [])
+    if "updatesSeen" not in m:
+        unseen = items[:UPDATES_FIRST]
+    else:
+        unseen = [u for u in items if u["id"] not in seen]
+    return {"unseen": unseen, "count": len(unseen)}
+
+
+@app.get("/api/updates")
+def get_updates(user=Depends(current_user)):
+    return {"items": update_list(user), **updates_for(user),
+            "canPost": bool(user.get("isAdmin") or user.get("perm") == "head")}
+
+
+@app.post("/api/updates/seen")
+def seen_updates(user=Depends(current_user)):
+    ids = [u["id"] for u in update_list(user)]
+    db.members.update_one({"id": user["id"]}, {"$set": {"updatesSeen": ids, "updatesSeenAt": now_iso()}})
+    return {"ok": True, "count": 0}
+
+
+@app.post("/api/updates")
+def post_update(body: dict, user=Depends(require("head"))):
+    """Pengumuman dari Marketing Manager, tampil di 'Yang baru' semua orang saat login berikutnya."""
+    title = (body.get("title") or "").strip()
+    text = (body.get("text") or "").strip()
+    if not title or not text:
+        err(400, "Isi judul dan isi pengumuman.")
+    if len(title) > 80 or len(text) > 600:
+        err(400, "Judul maksimal 80 karakter, isi maksimal 600 karakter.")
+    to = body.get("to") if body.get("to") in PAGE_NAMES else None
+    roles = [r for r in (body.get("only") or []) if r in ("head", "planner", "channel_pic", "finance", "data", "viewer")]
+    d = today().isoformat()
+    u = {"id": f"{d}-c{secrets.token_hex(3)}", "date": d, "title": title, "text": text, "to": to, "only": roles,
+         "by": user["name"], "at": now_iso()}
+    db.updates.insert_one(u)
+    audit(user, "settings", "Membuat pengumuman Yang baru", title, text[:200])
+    return clean(u)
+
+
+@app.delete("/api/updates/{uid}")
+def delete_update(uid: str, user=Depends(require("head"))):
+    u = db.updates.find_one({"id": uid})
+    if not u:
+        err(404, "Pengumuman tidak ditemukan (pembaruan fitur bawaan tidak bisa dihapus).")
+    db.updates.delete_one({"id": uid})
+    audit(user, "settings", "Menghapus pengumuman Yang baru", u.get("title", ""))
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------

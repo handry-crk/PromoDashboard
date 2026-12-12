@@ -926,3 +926,65 @@ def test_rain_season():
     tp = c.post("/api/auth/setup", json={"token": r3["setupToken"], "pin": "6666"}).json()["token"]
     assert c.get("/api/rain", headers=H(tp)).json()["canEdit"] is False
     assert c.put("/api/rain", headers=H(tp), json={"dropPct": 10}).status_code == 403
+
+
+def test_updates_and_activity_log():
+    for col in db.list_collection_names():
+        db[col].drop()
+    ha = c.post("/api/auth/register", json={"name": "Handry", "pin": "1234", "email": "handry@citarasakuliner.com"}).json()["token"]
+    c.post("/api/seed/crk", headers=H(ha))
+    # Yang baru: akun baru melihat 5 terbaru, sesuai role
+    st = c.get("/api/state", headers=H(ha)).json()
+    assert st["updates"]["count"] == 5 and st["updates"]["unseen"][0]["date"] >= st["updates"]["unseen"][-1]["date"]
+    u = c.get("/api/updates", headers=H(ha)).json()
+    assert u["canPost"] and any(x["title"] == "Report Direksi" for x in u["items"])
+    assert c.post("/api/updates/seen", headers=H(ha)).status_code == 200
+    assert c.get("/api/state", headers=H(ha)).json()["updates"]["count"] == 0
+    # pengumuman dari Marketing Manager tampil lagi saat login berikutnya
+    assert c.post("/api/updates", headers=H(ha), json={"title": "", "text": "x"}).status_code == 400
+    a = c.post("/api/updates", headers=H(ha), json={"title": "Promo Januari", "text": "Cek usulan Musim hujan.", "to": "/hujan", "only": ["planner"]}).json()
+    assert a["only"] == ["planner"] and c.get("/api/state", headers=H(ha)).json()["updates"]["count"] == 0   # bukan untuk head
+    b = c.post("/api/updates", headers=H(ha), json={"title": "Libur akhir tahun", "text": "Jadwal review Finance mundur.", "to": "/bukan-halaman"}).json()
+    assert b["to"] is None
+    un = c.get("/api/state", headers=H(ha)).json()["updates"]
+    assert un["count"] == 1 and un["unseen"][0]["title"] == "Libur akhir tahun"
+    # planner: tidak melihat yang khusus Manager, melihat pengumuman untuk planner
+    r = c.post("/api/members", headers=H(ha), json={"name": "Pita", "email": "pita@citarasakuliner.com", "role": "team_leader"}).json()
+    tp = c.post("/api/auth/setup", json={"token": r["setupToken"], "pin": "6666"}, headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) Mobile Safari"}).json()["token"]
+    items = c.get("/api/updates", headers=H(tp)).json()["items"]
+    titles = [x["title"] for x in items]
+    assert "Report Direksi" not in titles and "Promo Januari" in titles and "Musim hujan" in titles and not c.get("/api/updates", headers=H(tp)).json()["canPost"]
+    assert c.post("/api/updates", headers=H(tp), json={"title": "a", "text": "b"}).status_code == 403
+    assert c.delete(f"/api/updates/{a['id']}", headers=H(tp)).status_code == 403
+    assert c.delete(f"/api/updates/{a['id']}", headers=H(ha)).status_code == 200
+    assert c.delete("/api/updates/2026-12-12-1", headers=H(ha)).status_code == 404
+    # log aktivitas: login gagal, login, halaman (sekali per 30 menit), logout
+    assert c.post("/api/auth/login", json={"identifier": "Pita", "pin": "0000"}).status_code == 401
+    assert c.post("/api/auth/login", json={"identifier": "Hantu", "pin": "0000"}).status_code == 401
+    tp2 = c.post("/api/auth/login", json={"identifier": "pita@citarasakuliner.com", "pin": "6666"},
+                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0) Chrome/130"}).json()["token"]
+    for _ in range(3):
+        c.post("/api/activity/page", headers=H(tp2), json={"page": "/hujan"})
+    c.post("/api/activity/page", headers=H(tp2), json={"page": "/promo/abc123"})
+    assert c.post("/api/activity/page", headers=H(tp2), json={"page": "/<script>"}).json()["ok"] is False
+    c.post("/api/auth/logout", headers=H(tp2))
+    assert c.get("/api/activity", headers=H(tp)).status_code == 403              # planner tidak bisa melihat log
+    d = c.get("/api/activity", headers=H(ha)).json()
+    mine = [x for x in d["rows"] if x["byName"] in ("Pita", "Hantu")]
+    kinds = [x["type"] for x in reversed(mine)]
+    assert kinds == ["aktivasi", "login_gagal", "login_gagal", "login", "halaman", "halaman", "logout"]
+    assert [x["pageLabel"] for x in mine if x["type"] == "halaman"] == ["Detail promo", "Musim hujan"]
+    assert mine[-1]["device"] == "HP · Safari" and mine[-4]["device"] == "Komputer · Chrome" and mine[-4]["jam"] and "ip" in mine[0]
+    assert next(x for x in mine if x["byName"] == "Hantu")["detail"] == "Nama/email tidak dikenal"
+    p = next(x for x in d["people"] if x["name"] == "Pita")
+    assert p["logins"] == 2 and p["fails"] == 1 and p["activeDays"] == 1 and p["topPages"][0] == {"page": "Musim hujan", "n": 1} and p["lastLoginAt"]
+    assert [x["type"] for x in c.get("/api/activity?type=login_gagal", headers=H(ha)).json()["rows"]] == ["login_gagal", "login_gagal"]
+    assert c.get(f"/api/activity?by={p['id']}&date_from=2000-01-01&date_to=2000-01-02", headers=H(ha)).json()["rows"] == []
+    assert c.get("/api/activity?date_from=salah", headers=H(ha)).status_code == 400
+    # Data & Tech melihat log, tanpa IP
+    r2 = c.post("/api/members", headers=H(ha), json={"name": "Dimas", "email": "dimas@citarasakuliner.com", "role": "data_tech"}).json()
+    td = c.post("/api/auth/setup", json={"token": r2["setupToken"], "pin": "7777"}).json()["token"]
+    dd = c.get("/api/activity", headers=H(td)).json()
+    assert dd["rows"] and all("ip" not in x for x in dd["rows"]) and not dd["showIp"]
+    bk = c.get("/api/backup", headers=H(td)).json()
+    assert bk["activity"] and all("ip" not in x for x in bk["activity"]) and "updates" in bk

@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { Home as HomeI, Calculator as CalcI, Sparkles, Library as LibI, MoreHorizontal, Package, Store, Settings as SetI, LogOut, CalendarDays, Bot, GraduationCap, History as HistI, BarChart3, BadgeDollarSign, Presentation, CloudRain } from "lucide-react";
+import { Home as HomeI, Calculator as CalcI, Sparkles, Library as LibI, MoreHorizontal, Package, Store, Settings as SetI, LogOut, CalendarDays, Bot, GraduationCap, History as HistI, BarChart3, BadgeDollarSign, Presentation, CloudRain, Bell, Activity as ActI } from "lucide-react";
 import { api, setToken, getToken } from "./lib";
 import { Loader, useToast, Sheet } from "./ui";
 import Login from "./pages/Login";
@@ -22,6 +22,8 @@ import Performance from "./pages/Performance";
 import Pricing from "./pages/Pricing";
 import Direksi from "./pages/Direksi";
 import Rain from "./pages/Rain";
+import Updates, { WhatsNew } from "./pages/Updates";
+import Activity from "./pages/Activity";
 
 function useHash() {
   const [h, setH] = useState(window.location.hash.slice(1) || "/");
@@ -51,6 +53,8 @@ const MORE = [
   { to: "/harga", label: "Harga jual sehat", short: "Harga", icon: BadgeDollarSign, noDesk: true },
   { to: "/platform", label: "Platform & Biaya", short: "Biaya", icon: Store },
   { to: "/riwayat", label: "Riwayat perubahan", short: "Riwayat", icon: HistI },
+  { to: "/aktivitas", label: "Log aktivitas", short: "Aktivitas", icon: ActI, noDesk: true, logOnly: true },
+  { to: "/update", label: "Yang baru", icon: Bell, noDesk: true },
   { to: "/settings", label: "Settings", icon: SetI },
 ];
 
@@ -73,6 +77,8 @@ function Main() {
   }, []); // eslint-disable-line
 
   useEffect(() => { if (getToken()) load(); }, [load]);
+  const [pathOnly] = hash.split("/").filter(Boolean);
+  useEffect(() => { if (st?.user?.id) api("/activity/page", { method: "POST", body: { page: "/" + (pathOnly || "") } }).catch(() => {}); }, [pathOnly, st?.user?.id]);
   useEffect(() => {
     if (!st) return;
     const t = setInterval(() => { if (!document.hidden && ["/", "/library"].includes(hash)) load(); }, 8000);
@@ -82,7 +88,7 @@ function Main() {
   if (loading) return <div className="min-h-screen flex items-center justify-center"><Loader text="Menyiapkan dashboard…" /></div>;
   if (!st) return <Login onIn={() => { setLoading(true); load(); }} />;
 
-  const logout = async () => { try { await api("/auth/logout", { method: "POST" }); } catch { /* */ } setToken(null); setSt(null); setMore(false); go("/"); };
+  const logout = async () => { try { sessionStorage.removeItem(`crk_wn_${st.user.id}`); } catch { /* */ } try { await api("/auth/logout", { method: "POST" }); } catch { /* */ } setToken(null); setSt(null); setMore(false); go("/"); };
   const [path, arg] = (() => { const parts = hash.split("/").filter(Boolean); return ["/" + (parts[0] || ""), parts[1]]; })();
   const props = { st, reload: load };
   let page;
@@ -96,6 +102,8 @@ function Main() {
     case "/performa": page = <Performance {...props} />; break;
     case "/direksi": page = <Direksi />; break;
     case "/hujan": page = <Rain {...props} />; break;
+    case "/update": page = <Updates {...props} />; break;
+    case "/aktivitas": page = <Activity {...props} />; break;
     case "/rencana": page = <Plan {...props} />; break;
     case "/riwayat": page = <HistoryPage {...props} />; break;
     case "/library": page = <Library {...props} />; break;
@@ -109,12 +117,15 @@ function Main() {
   const HIDE = viewer ? ["/hitung", "/rekomendasi", "/settings", "/riwayat", "/harga", "/hujan"] : [];
   const nav = NAV.filter((n) => !HIDE.includes(n.to));
   const isHead = st.user.isAdmin || st.user.perm === "head";
-  const moreNav = MORE.filter((n) => !HIDE.includes(n.to) && (!n.headOnly || isHead));
+  const canLog = isHead || st.user.perm === "data";
+  const moreNav = MORE.filter((n) => !HIDE.includes(n.to) && (!n.headOnly || isHead) && (!n.logOnly || canLog));
+  if (path === "/aktivitas" && !canLog) page = <div className="card p-6 text-[15px]">Log aktivitas hanya untuk Marketing Manager dan Data & Tech Manager.</div>;
+  const unseen = st.updates?.count || 0;
   if (path === "/direksi" && !isHead) page = <div className="card p-6 text-[15px]">Report Direksi hanya untuk Marketing Manager.</div>;
   if (viewer && ["/hitung", "/rekomendasi", "/riwayat", "/rencana", "/harga", "/hujan"].includes(path)) {
     page = <div className="card p-6 text-[15px]">Halaman ini hanya untuk tim yang menghitung promo. Sebagai Viewer, Anda bisa melihat promo di Library dan Kalender.</div>;
   }
-  const active = (to) => (to === "/" ? path === "/" : path === to || (to === "/library" && path === "/promo") || (to === "/kalender" && (path === "/rencana" || path === "/hujan")) || (to === "/produk" && path === "/harga"));
+  const active = (to) => (to === "/" ? path === "/" : path === to || (to === "/library" && path === "/promo") || (to === "/kalender" && (path === "/rencana" || path === "/hujan")) || (to === "/produk" && path === "/harga") || (to === "/riwayat" && path === "/aktivitas"));
 
   return (
     <div className="min-h-screen pb-24 xl:pb-10 overflow-x-clip">
@@ -136,6 +147,11 @@ function Main() {
             ))}
           </nav>
           <div className="ml-auto flex items-center gap-2">
+            <a href="#/update" aria-label={unseen ? `Yang baru, ${unseen} belum dibaca` : "Yang baru"} title="Yang baru"
+              className={`relative w-10 h-10 rounded-full flex items-center justify-center ${path === "/update" ? "bg-cream text-bata" : "hover:bg-bata-dark"}`}>
+              <Bell size={19} />
+              {unseen > 0 && <span className="absolute top-1 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-cream text-bata text-[11px] font-extrabold flex items-center justify-center num">{unseen}</span>}
+            </a>
             <div className="hidden xl:block text-right leading-tight whitespace-nowrap">
               <div className="text-[13px] font-bold">{st.user.name}</div>
               <div className="text-[11px] opacity-80">{st.roles[st.user.role]}</div>
@@ -180,10 +196,12 @@ function Main() {
           </button>
         </div>
       </nav>
+      <WhatsNew st={st} reload={load} />
       <Sheet open={more} onClose={() => setMore(false)} title={`Halo, ${st.user.name}`}>
         <div className="grid gap-2">
           {moreNav.map((m) => { const I = m.icon; return (
-            <a key={m.to} href={`#${m.to}`} onClick={() => setMore(false)} className="card px-4 h-14 flex items-center gap-3 font-semibold"><I size={20} className="text-bata" />{m.label}</a>
+            <a key={m.to} href={`#${m.to}`} onClick={() => setMore(false)} className="card px-4 h-14 flex items-center gap-3 font-semibold"><I size={20} className="text-bata" />{m.label}
+              {m.to === "/update" && unseen > 0 && <span className="ml-auto rounded-full bg-bata text-cream px-2 text-[12px] font-bold num">{unseen}</span>}</a>
           ); })}
           <button onClick={logout} className="card px-4 h-14 flex items-center gap-3 font-semibold text-bata"><LogOut size={20} />Logout</button>
         </div>
