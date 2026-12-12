@@ -988,3 +988,30 @@ def test_updates_and_activity_log():
     assert dd["rows"] and all("ip" not in x for x in dd["rows"]) and not dd["showIp"]
     bk = c.get("/api/backup", headers=H(td)).json()
     assert bk["activity"] and all("ip" not in x for x in bk["activity"]) and "updates" in bk
+
+
+def test_hpp_november_migration():
+    from app.main import migrate_hpp_oktober, migrate_hpp_november, HPP_NOV
+    for col in db.list_collection_names():
+        db[col].drop()
+    ha = c.post("/api/auth/register", json={"name": "Handry", "pin": "1234", "email": "handry@citarasakuliner.com"}).json()["token"]
+    c.post("/api/seed/crk", headers=H(ha))
+    migrate_hpp_oktober()
+    before = {p["id"]: p for p in c.get("/api/state", headers=H(ha)).json()["products"]}
+    migrate_hpp_november()
+    P = {p["id"]: p for p in c.get("/api/state", headers=H(ha)).json()["products"]}
+    # dari sheet: Cimol Bojot 5.007, Bojot besar 7.275, Keju (Mozza) 7.653 / 14.139, Kuah Keju 8.153, Mix Mozza Bojot 13.396, Frozen Keju Balado 10.097
+    assert (P["bojot-k"]["hpp"], P["bojot-b"]["hpp"], P["mozza-k"]["hpp"], P["mozza-b"]["hpp"]) == (5007, 7275, 7653, 14139)
+    assert (P["kuah-mozza"]["hpp"], P["mix-mozza-bojot"]["hpp"], P["fz-mozza-balado"]["hpp"], P["fz-ayam-jagung"]["hpp"]) == (8153, 13396, 10097, 9896)
+    assert len(HPP_NOV) == 24
+    for pid, p in P.items():
+        assert p["prices"] == before[pid]["prices"]
+        if pid not in HPP_NOV:
+            assert p["hpp"] == before[pid]["hpp"], pid        # Kuah Keju Beef/Ayam, New Series, minuman tidak disentuh
+    rows = [r for r in c.get("/api/audit?category=produk", headers=H(ha)).json()["rows"] if "November" in r["target"]]
+    assert len(rows) == 4 and all(r["byName"] == "Sistem" for r in rows)
+    assert any("Cimol Bojot Kecil 6.727 → 5.007" in r["detail"] for r in rows)
+    c.put("/api/products/mozza-b", headers=H(ha), json={"hpp": 14000})
+    migrate_hpp_november()
+    assert db.products.find_one({"id": "mozza-b"})["hpp"] == 14000
+    assert any(u["title"].startswith("HPP November") for u in c.get("/api/updates", headers=H(ha)).json()["items"])

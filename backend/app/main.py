@@ -1716,10 +1716,44 @@ def migrate_hpp_oktober():
         log.warning("Migrasi HPP Oktober gagal: %s", e)
 
 
+# HPP November 2026 proporsional (Google Sheet "HPP - Menu PT CRK", tab "HPP November Propotional", 12 Des 2026).
+# Kolom HPP = direct material + biaya outlet & offline proporsional + bumbu + logistik 3%; Frozen = direct material + biaya online proporsional.
+HPP_NOV = {"bojot-k": 5007, "bojot-b": 7275, "mozza-k": 7653, "mozza-b": 14139, "ayam-k": 6179, "ayam-b": 12815,
+           "beef-k": 6289, "beef-b": 13102, "kuah-mozza": 8153,
+           "mix-mozza-bojot": 13396, "mix-ayam-bojot": 11921, "mix-beef-bojot": 12032, "mix-mozza-ayam": 14567, "mix-mozza-beef": 14678,
+           "fz-mozza-asin": 9956, "fz-mozza-bawang": 9811, "fz-mozza-balado": 10097, "fz-mozza-bbq": 9829, "fz-mozza-jagung": 10042,
+           "fz-ayam-asin": 9747, "fz-ayam-bawang": 9586, "fz-ayam-balado": 9763, "fz-ayam-bbq": 9869, "fz-ayam-jagung": 9896}
+
+
+def migrate_hpp_november():
+    """Jalan sekali. Setelah itu HPP diatur di Produk & HPP (edit atau import CSV)."""
+    key = "hpp_november_prop_2026_12_12"
+    try:
+        s_ = db.settings.find_one({"_id": "main"})
+        if not s_ or key in (s_.get("migrations") or []) or db.products.count_documents({}) == 0:
+            return
+        changed = []
+        for pid, hpp in HPP_NOV.items():
+            p = db.products.find_one({"id": pid})
+            if p and int(p.get("hpp") or 0) != hpp:
+                db.products.update_one({"id": pid}, {"$set": {"hpp": hpp}})
+                changed.append(f"{p['nama']} {fmt_num(p.get('hpp'))} → {fmt_num(hpp)}")
+        db.settings.update_one({"_id": "main"}, {"$addToSet": {"migrations": key}})
+        if changed:
+            bump_price_version({"name": "Sistem"}, "HPP November 2026 proporsional (Google Sheet Finance, 12 Des 2026)")
+            for i in range(0, len(changed), 6):
+                audit(None, "produk", "Mengubah HPP produk", f"HPP November proporsional ({i + 1}–{min(i + 6, len(changed))} dari {len(changed)})",
+                      "; ".join(changed[i:i + 6]), "HPP - Menu PT CRK › HPP November Propotional")
+            log.info("HPP November diterapkan ke %s produk", len(changed))
+    except Exception as e:  # pragma: no cover
+        log.warning("Migrasi HPP November gagal: %s", e)
+
+
 seed_preset_members()
 migrate_kios_only_products()
 migrate_marketplace_fees()
 migrate_hpp_oktober()
+migrate_hpp_november()
 
 
 @app.post("/api/invites")
@@ -3366,6 +3400,9 @@ UPDATES = [
     {"id": "2026-12-12-3", "date": "2026-12-12", "title": "Yang baru",
      "text": "Setiap login, fitur baru yang belum Anda lihat muncul di sini. Daftar lengkapnya ada di menu Lainnya → Yang baru.",
      "to": "/update", "hide": ["head", "data"]},
+    {"id": "2026-12-12-4", "date": "2026-12-12", "title": "HPP November 2026 (proporsional)",
+     "text": "HPP cimol reguler, Mix, Kuah Keju Mozza, dan Frozen sekarang memakai HPP November proporsional dari Finance (termasuk biaya outlet, bumbu, dan logistik). Harga jual tidak berubah. Cek ulang margin di Produk & HPP dan Harga jual sehat.",
+     "to": "/produk", "hide": ["viewer"]},
     {"id": "2026-12-12-1", "date": "2026-12-12", "title": "Musim hujan",
      "text": "Asumsi jam hujan (15.00–21.00), perkiraan dampaknya ke gerobak, dan usulan promo per jendela jam: Sebelum Hujan, Paket Ngeju Jam Hujan, Stok Hujan, dan Paket Hujan online food. Usulan bisa langsung disimpan sebagai draft.",
      "to": "/hujan", "hide": ["viewer"]},
