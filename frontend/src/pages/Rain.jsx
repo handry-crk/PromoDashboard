@@ -24,11 +24,17 @@ function DayStrip({ c }) {
         <div className="absolute inset-y-0 bg-[#F2D9A6]" style={{ left: pos(c.openFrom), width: `calc(${pos(c.rainFrom)} - ${pos(c.openFrom)})` }} />
         <div className="absolute inset-y-0 bg-[#9FB4C7]" style={{ left: pos(c.rainFrom), width: `calc(${pos(c.rainTo)} - ${pos(c.rainFrom)})`,
           backgroundImage: "repeating-linear-gradient(115deg, rgba(255,255,255,.35) 0 2px, transparent 2px 9px)" }} />
-        <div className="absolute inset-y-0 flex items-center gap-1.5 px-2 text-[12.5px] font-bold text-[#7A4E0E]" style={{ left: pos(c.openFrom) }}><Sun size={15} />Kering</div>
-        <div className="absolute inset-y-0 flex items-center gap-1.5 px-2 text-[12.5px] font-bold text-[#1E3446]" style={{ left: pos(c.rainFrom) }}><CloudRain size={15} />Hujan</div>
+        {c.rainFrom - c.openFrom >= 3 && <div className="absolute inset-y-0 flex items-center gap-1.5 px-2 text-[12.5px] font-bold text-[#7A4E0E]" style={{ left: pos(c.openFrom) }}><Sun size={15} />Kering</div>}
+        {c.rainFrom - c.openFrom >= 1 && c.rainFrom - c.openFrom < 3 && <div className="absolute inset-y-0 flex items-center justify-center text-[#7A4E0E]" style={{ left: pos(c.openFrom), width: `calc(${pos(c.rainFrom)} - ${pos(c.openFrom)})` }}><Sun size={15} /></div>}
+        {c.rainTo - c.rainFrom >= 3 ? <div className="absolute inset-y-0 flex items-center gap-1.5 px-2 text-[12.5px] font-bold text-[#1E3446]" style={{ left: pos(c.rainFrom) }}><CloudRain size={15} />Hujan</div>
+          : <div className="absolute inset-y-0 flex items-center justify-center text-[#1E3446]" style={{ left: pos(c.rainFrom), width: `calc(${pos(c.rainTo)} - ${pos(c.rainFrom)})` }}><CloudRain size={15} /></div>}
       </div>
       <div className="relative h-5 text-[11px] text-ink/55 num">
         {[6, 9, 12, 15, 18, 21, 24].map((h) => <span key={h} className="absolute -translate-x-1/2" style={{ left: pos(h) }}>{String(h).padStart(2, "0")}</span>)}
+      </div>
+      <div className="flex flex-wrap gap-x-4 gap-y-1 mt-1 text-[13px]">
+        <span className="inline-flex items-center gap-1.5"><i className="inline-block w-3 h-3 rounded-sm bg-[#F2D9A6]" />Kering <b className="num">{String(c.openFrom).padStart(2, "0")}.00–{String(c.rainFrom).padStart(2, "0")}.00</b></span>
+        <span className="inline-flex items-center gap-1.5"><i className="inline-block w-3 h-3 rounded-sm bg-[#9FB4C7]" />Hujan <b className="num">{String(c.rainFrom).padStart(2, "0")}.00–{String(c.rainTo).padStart(2, "0")}.00</b></span>
       </div>
     </div>
   );
@@ -133,7 +139,7 @@ export default function Rain({ st, reload }) {
           <div className="font-extrabold text-[17px]">{fmtDate(se.start)} – {fmtDate(se.end)}</div>
           <div className="text-[13px] text-ink/60">
             {se.status === "berjalan" ? `Sedang berjalan, sisa ${se.daysLeft} hari` : se.status === "belum" ? `Mulai ${fmtDate(se.start)}` : "Musim sudah lewat"}
-            {c.custom ? ` · asumsi diubah ${c.updatedBy || ""}` : " · asumsi bawaan"}
+            {c.custom ? ` · asumsi diubah ${c.updatedBy || ""}` : c.rainSource === "prakiraan" ? " · jam dari prakiraan" : " · asumsi bawaan"}
           </div>
         </div>
         <DayStrip c={c} />
